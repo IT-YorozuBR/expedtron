@@ -94,6 +94,7 @@ $bipagens_livres = $stmt_livres->fetchAll(PDO::FETCH_ASSOC);
             <div>
                 <a href="dashboard.php" class="btn btn-outline-light me-2"><i class="fas fa-chart-bar"></i> Dashboard</a>
                 <a href="leituras.php" class="btn btn-outline-light me-2"><i class="fas fa-list-check"></i> Leituras</a>
+                <a href="partnumbers_duplos.php" class="btn btn-outline-light me-2"><i class="fas fa-copy"></i> Etiqueta Dupla</a>
                 <a href="Expedicao.php" class="btn btn-outline-light me-2"><i class="fas fa-arrow-left"></i> Voltar</a>
                 <a href="logout.php" class="btn btn-outline-light"><i class="fas fa-sign-out-alt"></i> Sair</a>
             </div>
@@ -167,7 +168,14 @@ $bipagens_livres = $stmt_livres->fetchAll(PDO::FETCH_ASSOC);
                                         <input type="checkbox" class="form-check-input chk-bipagem" name="ids[]" value="<?php echo (int)$b['id']; ?>">
                                     </td>
                                     <td><?php echo (int)$b['id']; ?></td>
-                                    <td><span class="badge bg-dark"><?php echo htmlspecialchars($b['part_number1']); ?></span></td>
+                                    <td>
+                                        <span class="badge bg-dark"><?php echo htmlspecialchars($b['part_number1']); ?></span>
+                                        <?php if ((int)$b['etiquetas_lidas'] > 1): ?>
+                                        <span class="badge bg-info text-dark" title="<?php echo (int)$b['etiquetas_lidas']; ?> etiquetas lidas para esta peça, contadas como 1 bipagem">
+                                            <i class="fas fa-copy"></i> x<?php echo (int)$b['etiquetas_lidas']; ?>
+                                        </span>
+                                        <?php endif; ?>
+                                    </td>
                                     <td><span class="badge bg-secondary"><?php echo htmlspecialchars($b['part_number2']); ?></span></td>
                                     <td>
                                         <?php if ($b['resultado'] === 'LIBERADO'): ?>

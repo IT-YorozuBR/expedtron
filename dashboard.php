@@ -9,7 +9,41 @@ $aviso = $_SESSION['aviso'] ?? null;
 $sucesso = $_SESSION['sucesso'] ?? null;
 unset($_SESSION['aviso'], $_SESSION['sucesso']);
 
-$total_lotes = (int)$conn->query("SELECT COUNT(*) FROM lotes")->fetchColumn();
+// ===== FILTROS =====
+$busca = trim($_GET['busca'] ?? '');
+$status_filtro = $_GET['status'] ?? '';
+if (!in_array($status_filtro, ['criado', 'aguardando_assinatura', 'assinado'], true)) {
+    $status_filtro = '';
+}
+$data_de = trim($_GET['data_de'] ?? '');
+$data_ate = trim($_GET['data_ate'] ?? '');
+
+$where = [];
+$params = [];
+
+if ($busca !== '') {
+    $where[] = "(l.nome LIKE ? OR l.placa LIKE ? OR l.motorista LIKE ? OR l.numero_nota LIKE ?)";
+    $termo = '%' . $busca . '%';
+    array_push($params, $termo, $termo, $termo, $termo);
+}
+if ($status_filtro !== '') {
+    $where[] = "l.status = ?";
+    $params[] = $status_filtro;
+}
+if ($data_de !== '') {
+    $where[] = "l.data_expedicao >= ?";
+    $params[] = $data_de;
+}
+if ($data_ate !== '') {
+    $where[] = "l.data_expedicao <= ?";
+    $params[] = $data_ate;
+}
+
+$where_sql = $where ? ('WHERE ' . implode(' AND ', $where)) : '';
+
+$stmt_total = $conn->prepare("SELECT COUNT(*) FROM lotes l $where_sql");
+$stmt_total->execute($params);
+$total_lotes = (int)$stmt_total->fetchColumn();
 
 $opcoes_tamanho_pagina = [10, 20, 50, 100];
 $pg = paginacao_calcular($total_lotes, $opcoes_tamanho_pagina, 20);
@@ -21,14 +55,21 @@ $stmt_lotes = $conn->prepare("
            COUNT(v.id) AS total
     FROM lotes l
     LEFT JOIN validacoes v ON v.lote_nome = l.nome
+    $where_sql
     GROUP BY l.id
     ORDER BY l.id DESC
     LIMIT ? OFFSET ?
 ");
-$stmt_lotes->bindValue(1, $pg['tamanho_pagina'], PDO::PARAM_INT);
-$stmt_lotes->bindValue(2, $pg['offset'], PDO::PARAM_INT);
+$i = 1;
+foreach ($params as $p) {
+    $stmt_lotes->bindValue($i++, $p);
+}
+$stmt_lotes->bindValue($i++, $pg['tamanho_pagina'], PDO::PARAM_INT);
+$stmt_lotes->bindValue($i++, $pg['offset'], PDO::PARAM_INT);
 $stmt_lotes->execute();
 $lotes = $stmt_lotes->fetchAll(PDO::FETCH_ASSOC);
+
+$total_lotes_geral = (int)$conn->query("SELECT COUNT(*) FROM lotes")->fetchColumn();
 
 $stmt_itens = $conn->prepare("SELECT * FROM validacoes WHERE lote_nome = ? ORDER BY id ASC");
 $stmt_movs = $conn->prepare("SELECT * FROM lote_movimentacoes WHERE lote_id = ? ORDER BY id ASC");
@@ -44,21 +85,6 @@ foreach ($lotes as $lote) {
 
 $total_bipagens_livres = (int)$conn->query("SELECT COUNT(*) FROM validacoes WHERE lote_nome IS NULL AND resultado = 'LIBERADO'")->fetchColumn();
 
-function rotulo_status_lote($status) {
-    switch ($status) {
-        case 'aguardando_assinatura': return ['Aguardando Assinatura', 'bg-primary'];
-        case 'assinado': return ['Assinado', 'bg-success'];
-        default: return ['Criado', 'bg-secondary'];
-    }
-}
-
-function rotulo_acao_movimentacao($acao) {
-    switch ($acao) {
-        case 'confirmado': return ['Dados de expedição confirmados', 'bg-primary'];
-        case 'assinado': return ['Assinado pelo motorista', 'bg-success'];
-        default: return ['Lote criado', 'bg-secondary'];
-    }
-}
 ?>
 <!DOCTYPE html>
 <html lang="pt-BR">
@@ -146,6 +172,33 @@ function rotulo_acao_movimentacao($acao) {
             align-items: center;
         }
         .linha-tempo li:last-child { border-bottom: none; }
+        .filtro-card {
+            border-left: 5px solid #3498db;
+        }
+        .lote-table {
+            border-radius: 10px;
+            overflow: hidden;
+            box-shadow: 0 2px 10px rgba(0,0,0,0.1);
+            font-size: 0.9rem;
+        }
+        .lote-table thead th {
+            background-color: #2c3e50;
+            color: white;
+            white-space: nowrap;
+            font-size: 0.8rem;
+            text-transform: uppercase;
+            letter-spacing: 0.03em;
+            border: none;
+        }
+        .lote-table tbody tr td:first-child {
+            border-left: 4px solid #6c757d;
+        }
+        .lote-table tbody tr.status-aguardando_assinatura td:first-child {
+            border-left-color: #3498db;
+        }
+        .lote-table tbody tr.status-assinado td:first-child {
+            border-left-color: #27ae60;
+        }
     </style>
 </head>
 <body>
@@ -158,6 +211,7 @@ function rotulo_acao_movimentacao($acao) {
             <div>
                 <a href="lotes.php" class="btn btn-outline-light me-2"><i class="fas fa-boxes"></i> Criar Lote</a>
                 <a href="leituras.php" class="btn btn-outline-light me-2"><i class="fas fa-list-check"></i> Leituras</a>
+                <a href="partnumbers_duplos.php" class="btn btn-outline-light me-2"><i class="fas fa-copy"></i> Etiqueta Dupla</a>
                 <a href="Expedicao.php" class="btn btn-outline-light me-2"><i class="fas fa-arrow-left"></i> Voltar</a>
                 <a href="logout.php" class="btn btn-outline-light"><i class="fas fa-sign-out-alt"></i> Sair</a>
             </div>
@@ -188,64 +242,113 @@ function rotulo_acao_movimentacao($acao) {
             </div>
         </div>
 
-        <?php if ($total_lotes === 0): ?>
+        <div class="card mb-3 filtro-card">
+            <div class="card-body">
+                <form method="GET" class="row g-2 align-items-end">
+                    <div class="col-md-4 col-lg-4">
+                        <label class="form-label small fw-bold mb-1">Buscar</label>
+                        <input type="text" name="busca" class="form-control form-control-sm"
+                               placeholder="Lote, placa, motorista ou nota"
+                               value="<?php echo htmlspecialchars($busca); ?>">
+                    </div>
+                    <div class="col-md-2 col-lg-2">
+                        <label class="form-label small fw-bold mb-1">Status</label>
+                        <select name="status" class="form-select form-select-sm">
+                            <option value="" <?php echo $status_filtro === '' ? 'selected' : ''; ?>>Todos</option>
+                            <option value="criado" <?php echo $status_filtro === 'criado' ? 'selected' : ''; ?>>Criado</option>
+                            <option value="aguardando_assinatura" <?php echo $status_filtro === 'aguardando_assinatura' ? 'selected' : ''; ?>>Aguardando Assinatura</option>
+                            <option value="assinado" <?php echo $status_filtro === 'assinado' ? 'selected' : ''; ?>>Assinado</option>
+                        </select>
+                    </div>
+                    <div class="col-md-2 col-lg-2">
+                        <label class="form-label small fw-bold mb-1">Expedição de</label>
+                        <input type="date" name="data_de" class="form-control form-control-sm" value="<?php echo htmlspecialchars($data_de); ?>">
+                    </div>
+                    <div class="col-md-2 col-lg-2">
+                        <label class="form-label small fw-bold mb-1">até</label>
+                        <input type="date" name="data_ate" class="form-control form-control-sm" value="<?php echo htmlspecialchars($data_ate); ?>">
+                    </div>
+                    <div class="col-md-2 col-lg-2 d-flex gap-2">
+                        <button type="submit" class="btn btn-primary btn-sm flex-fill"><i class="fas fa-search"></i> Filtrar</button>
+                        <a href="dashboard.php" class="btn btn-outline-secondary btn-sm flex-fill">Limpar</a>
+                    </div>
+                </form>
+            </div>
+        </div>
+
+        <?php if ($total_lotes_geral === 0): ?>
         <div class="alert alert-light text-center py-5">
             <i class="fas fa-boxes fa-4x text-muted mb-3"></i>
             <h4 class="text-muted">Nenhum lote criado ainda</h4>
             <p class="text-muted">Acesse "Criar Lote" para agrupar as bipagens livres.</p>
         </div>
+        <?php elseif ($total_lotes === 0): ?>
+        <div class="alert alert-light text-center py-5">
+            <i class="fas fa-filter-circle-xmark fa-3x text-muted mb-3"></i>
+            <h5 class="text-muted">Nenhum lote encontrado para esse filtro</h5>
+            <a href="dashboard.php" class="btn btn-sm btn-outline-secondary mt-2">Limpar filtros</a>
+        </div>
         <?php else: ?>
 
         <div class="d-flex justify-content-between align-items-center">
-            <div class="text-muted small">Página <?php echo $pg['pagina_atual']; ?> de <?php echo $pg['total_paginas']; ?> (<?php echo $total_lotes; ?> lote(s) no total)</div>
+            <div class="text-muted small">Página <?php echo $pg['pagina_atual']; ?> de <?php echo $pg['total_paginas']; ?> (<?php echo $total_lotes; ?> lote(s) encontrado(s))</div>
         </div>
         <?php paginacao_html($pg['pagina_atual'], $pg['total_paginas'], $pg['tamanho_pagina'], $opcoes_tamanho_pagina); ?>
 
-        <?php foreach ($lotes as $lote): ?>
-        <?php list($rotulo_status, $classe_status) = rotulo_status_lote($lote['status']); ?>
-        <div class="card lote-card status-<?php echo htmlspecialchars($lote['status']); ?>">
-            <div class="card-body">
-                <div class="row align-items-center">
-                    <div class="col-md-3">
-                        <div class="lote-nome"><i class="fas fa-box"></i> <?php echo htmlspecialchars($lote['nome']); ?></div>
-                        <span class="badge <?php echo $classe_status; ?> mt-1"><?php echo $rotulo_status; ?></span>
-                        <div class="text-muted mt-1">
-                            <small>
-                                Criado em <?php echo htmlspecialchars($lote['criado_em']); ?><br>
-                                Por: <?php echo htmlspecialchars($lote['usuario']); ?>
-                            </small>
-                        </div>
-                    </div>
-                    <div class="col-md-2 stat-mini">
-                        <div class="valor text-success"><?php echo (int)$lote['total']; ?></div>
-                        <small class="text-muted">Bipagens</small>
-                    </div>
-                    <div class="col-md-2 stat-mini">
-                        <div class="valor" style="font-size: 1.1rem;"><?php echo $lote['data_expedicao'] !== null ? htmlspecialchars($lote['data_expedicao']) : '-'; ?></div>
-                        <small class="text-muted">Expedição</small>
-                    </div>
-                    <div class="col-md-2 stat-mini">
-                        <div class="valor" style="font-size: 1.1rem;"><?php echo $lote['volume'] !== null ? htmlspecialchars($lote['volume']) : '-'; ?></div>
-                        <small class="text-muted">Volume</small>
-                    </div>
-                    <div class="col-md-3 text-end">
-                        <?php if ($lote['status'] === 'criado'): ?>
-                        <a href="confirmar_lote.php?id=<?php echo $lote['id']; ?>" class="btn btn-sm btn-primary mb-1">
-                            <i class="fas fa-clipboard-check"></i> Confirmar Dados
-                        </a><br>
-                        <?php elseif ($lote['status'] === 'aguardando_assinatura'): ?>
-                        <a href="assinar_lote.php?id=<?php echo $lote['id']; ?>" class="btn btn-sm btn-warning mb-1">
-                            <i class="fas fa-signature"></i> Coletar Assinatura
-                        </a><br>
-                        <?php endif; ?>
-                        <button class="btn btn-sm btn-outline-primary" data-bs-toggle="modal" data-bs-target="#modalLote<?php echo $lote['id']; ?>">
-                            <i class="fas fa-eye"></i> Ver Detalhes
-                        </button>
-                    </div>
-                </div>
-            </div>
+        <div class="table-responsive">
+            <table class="table table-hover align-middle bg-white lote-table">
+                <thead>
+                    <tr>
+                        <th>Lote</th>
+                        <th>Status</th>
+                        <th>Criado em</th>
+                        <th>Placa</th>
+                        <th>Motorista</th>
+                        <th>Nota</th>
+                        <th>Volume</th>
+                        <th>Expedição</th>
+                        <th class="text-center">Bipagens</th>
+                        <th class="text-end">Ações</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    <?php foreach ($lotes as $lote): ?>
+                    <?php list($rotulo_status, $classe_status) = rotulo_status_lote($lote['status']); ?>
+                    <tr class="linha-lote status-<?php echo htmlspecialchars($lote['status']); ?>">
+                        <td><span class="lote-nome"><i class="fas fa-box"></i> <?php echo htmlspecialchars($lote['nome']); ?></span></td>
+                        <td><span class="badge <?php echo $classe_status; ?>"><?php echo $rotulo_status; ?></span></td>
+                        <td>
+                            <small><?php echo htmlspecialchars($lote['criado_em']); ?><br>
+                            <span class="text-muted">por <?php echo htmlspecialchars($lote['usuario']); ?></span></small>
+                        </td>
+                        <td><?php echo $lote['placa'] !== null ? htmlspecialchars($lote['placa']) : '<span class="text-muted">-</span>'; ?></td>
+                        <td><?php echo $lote['motorista'] !== null ? htmlspecialchars($lote['motorista']) : '<span class="text-muted">-</span>'; ?></td>
+                        <td><?php echo $lote['numero_nota'] !== null ? htmlspecialchars($lote['numero_nota']) : '<span class="text-muted">-</span>'; ?></td>
+                        <td><?php echo $lote['volume'] !== null ? htmlspecialchars($lote['volume']) : '<span class="text-muted">-</span>'; ?></td>
+                        <td><?php echo $lote['data_expedicao'] !== null ? htmlspecialchars($lote['data_expedicao']) : '<span class="text-muted">-</span>'; ?></td>
+                        <td class="text-center"><span class="badge bg-light text-dark border"><?php echo (int)$lote['total']; ?></span></td>
+                        <td class="text-end text-nowrap">
+                            <?php if ($lote['status'] === 'criado'): ?>
+                            <a href="confirmar_lote.php?id=<?php echo $lote['id']; ?>" class="btn btn-sm btn-primary" title="Confirmar Dados">
+                                <i class="fas fa-clipboard-check"></i>
+                            </a>
+                            <?php elseif ($lote['status'] === 'aguardando_assinatura'): ?>
+                            <a href="assinar_lote.php?id=<?php echo $lote['id']; ?>" class="btn btn-sm btn-warning" title="Coletar Assinatura">
+                                <i class="fas fa-signature"></i>
+                            </a>
+                            <?php endif; ?>
+                            <button class="btn btn-sm btn-outline-primary" data-bs-toggle="modal" data-bs-target="#modalLote<?php echo $lote['id']; ?>" title="Ver Detalhes">
+                                <i class="fas fa-eye"></i>
+                            </button>
+                        </td>
+                    </tr>
+                    <?php endforeach; ?>
+                </tbody>
+            </table>
         </div>
 
+        <?php foreach ($lotes as $lote): ?>
+        <?php list($rotulo_status, $classe_status) = rotulo_status_lote($lote['status']); ?>
         <div class="modal fade" id="modalLote<?php echo $lote['id']; ?>" tabindex="-1">
             <div class="modal-dialog modal-xl">
                 <div class="modal-content">
@@ -259,7 +362,7 @@ function rotulo_acao_movimentacao($acao) {
 
                         <?php if ($lote['status'] !== 'criado'): ?>
                         <div class="dados-expedicao row">
-                            <div class="col-md-3">
+                            <div class="col-md-2">
                                 <dt>Placa</dt>
                                 <dd><?php echo htmlspecialchars($lote['placa']); ?></dd>
                             </div>
@@ -267,9 +370,13 @@ function rotulo_acao_movimentacao($acao) {
                                 <dt>Motorista</dt>
                                 <dd><?php echo htmlspecialchars($lote['motorista']); ?></dd>
                             </div>
-                            <div class="col-md-3">
+                            <div class="col-md-2">
                                 <dt>Data de Expedição</dt>
                                 <dd><?php echo htmlspecialchars($lote['data_expedicao']); ?></dd>
+                            </div>
+                            <div class="col-md-2">
+                                <dt>Número da Nota</dt>
+                                <dd><?php echo $lote['numero_nota'] !== null ? htmlspecialchars($lote['numero_nota']) : '-'; ?></dd>
                             </div>
                             <div class="col-md-3">
                                 <dt>Volume</dt>
@@ -299,6 +406,14 @@ function rotulo_acao_movimentacao($acao) {
                             </div>
                         </div>
 
+                        <div class="d-flex justify-content-between align-items-center mb-2">
+                            <dt class="text-uppercase text-muted mb-0" style="font-size:0.75rem;">Bipagens do Lote</dt>
+                            <?php if ($lote['status'] !== 'assinado'): ?>
+                            <a href="lote_bipagens.php?id=<?php echo $lote['id']; ?>" class="btn btn-sm btn-outline-primary">
+                                <i class="fas fa-pen-to-square"></i> Adicionar / Remover Bipagens
+                            </a>
+                            <?php endif; ?>
+                        </div>
                         <div class="table-responsive">
                             <table class="table table-striped table-sm">
                                 <thead>

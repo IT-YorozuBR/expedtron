@@ -30,6 +30,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $_POST['placa'] ?? '',
         $_POST['motorista'] ?? '',
         $_POST['data_expedicao'] ?? '',
+        $_POST['numero_nota'] ?? '',
         $_POST['volume'] ?? ''
     );
 
@@ -132,6 +133,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         <label class="form-label fw-bold">Data de Expedição</label>
                         <input type="date" name="data_expedicao" class="form-control form-control-lg"
                                value="<?php echo htmlspecialchars($_POST['data_expedicao'] ?? date('Y-m-d')); ?>" required>
+                    </div>
+
+                    <div class="mb-3">
+                        <label class="form-label fw-bold">Número da Nota</label>
+                        <input type="text" name="numero_nota" class="form-control form-control-lg"
+                               value="<?php echo htmlspecialchars($_POST['numero_nota'] ?? ''); ?>" required>
                     </div>
 
                     <div class="mb-4">

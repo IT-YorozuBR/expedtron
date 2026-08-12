@@ -334,7 +334,14 @@ function leituras_url_sem($chaves) {
                             <?php foreach ($leituras as $l): ?>
                             <tr class="<?php echo $l['_colombia'] ? 'table-warning' : ''; ?>">
                                 <td><?php echo (int)$l['id']; ?></td>
-                                <td><span class="badge bg-dark"><?php echo htmlspecialchars($l['part_number1']); ?></span></td>
+                                <td>
+                                    <span class="badge bg-dark"><?php echo htmlspecialchars($l['part_number1']); ?></span>
+                                    <?php if ((int)$l['etiquetas_lidas'] > 1): ?>
+                                    <span class="badge bg-info text-dark" title="<?php echo (int)$l['etiquetas_lidas']; ?> etiquetas lidas para esta peça, contadas como 1 bipagem">
+                                        <i class="fas fa-copy"></i> x<?php echo (int)$l['etiquetas_lidas']; ?>
+                                    </span>
+                                    <?php endif; ?>
+                                </td>
                                 <td><span class="badge bg-secondary"><?php echo htmlspecialchars($l['part_number2']); ?></span></td>
                                 <td>
                                     <?php if ($l['resultado'] === 'LIBERADO'): ?>

@@ -4,11 +4,16 @@
 // tela principal de expedição. Cria a tabela de usuários (se necessário)
 // e fornece funções de sessão/permissão.
 
+date_default_timezone_set('America/Sao_Paulo');
+
 if (session_status() === PHP_SESSION_NONE) {
     session_start();
 }
 
-define('DB_FILE_AUTH', __DIR__ . '/ValidacaoPN.db');
+// Caminho do banco SQLite. Configurável via variável de ambiente DB_PATH
+// (usada no Docker para gravar o banco num volume fora da pasta pública),
+// com fallback para o caminho local de sempre em ambiente sem Docker.
+define('DB_FILE_AUTH', getenv('DB_PATH') ?: (__DIR__ . '/ValidacaoPN.db'));
 
 function get_auth_conn() {
     static $conn = null;
@@ -93,6 +98,7 @@ function get_auth_conn() {
         'placa' => "TEXT",
         'motorista' => "TEXT",
         'data_expedicao' => "TEXT",
+        'numero_nota' => "TEXT",
         'volume' => "TEXT",
         'confirmado_por' => "TEXT",
         'confirmado_em' => "TEXT",
@@ -126,7 +132,123 @@ function get_auth_conn() {
         data_hora TEXT NOT NULL
     )");
 
+    // Part numbers com etiqueta dupla: peças que têm duas etiquetas de
+    // produção físicas, então geram duas bipagens para o mesmo item. A 2ª
+    // bipagem do mesmo part number (mesmo usuário, pouco tempo depois) é
+    // mesclada com a 1ª em vez de virar uma bipagem extra (ver
+    // partnumber_tem_etiqueta_dupla() e buscar_bipagem_livre_recente()).
+    $conn->exec("CREATE TABLE IF NOT EXISTS partnumbers_etiqueta_dupla (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        part_number TEXT UNIQUE NOT NULL,
+        criado_em TEXT NOT NULL,
+        usuario TEXT NOT NULL
+    )");
+
     return $conn;
+}
+
+// ===== LOGS (gravados no banco, tabela `logs`) =====
+// Compartilhado por todas as telas - qualquer ação relevante (bipagem,
+// criação/edição de lote, etc.) deve passar por aqui para ficar rastreável
+// em logs.php.
+function log_message($level, $message) {
+    $conn_logs = get_auth_conn();
+    $stmt = $conn_logs->prepare("INSERT INTO logs (nivel, mensagem, data_hora) VALUES (?, ?, ?)");
+    $stmt->execute([strtoupper($level), $message, date('Y-m-d H:i:s')]);
+}
+
+// ===== PART NUMBERS COM ETIQUETA DUPLA =====
+// Peças cadastradas aqui têm duas etiquetas de produção físicas por item, e
+// por isso são bipadas duas vezes. A 2ª bipagem do mesmo part number, feita
+// pelo mesmo usuário logo em seguida, deve contar como uma única bipagem
+// para não inflar a lista de "bipagens livres" usada para montar lotes.
+
+function normalizar_codigo_etiqueta_dupla($codigo) {
+    return strtoupper(preg_replace('/[^A-Z0-9]/i', '', (string)$codigo));
+}
+
+// Retorna a lista completa de part numbers cadastrados como etiqueta dupla.
+function listar_partnumbers_etiqueta_dupla() {
+    $conn = get_auth_conn();
+    return $conn->query("SELECT * FROM partnumbers_etiqueta_dupla ORDER BY part_number ASC")->fetchAll(PDO::FETCH_ASSOC);
+}
+
+// Indica se um part number está cadastrado como etiqueta dupla.
+function partnumber_tem_etiqueta_dupla($part_number) {
+    static $cache = null;
+    if ($cache === null) {
+        $conn = get_auth_conn();
+        $cache = array_fill_keys(
+            $conn->query("SELECT part_number FROM partnumbers_etiqueta_dupla")->fetchAll(PDO::FETCH_COLUMN),
+            true
+        );
+    }
+    return isset($cache[normalizar_codigo_etiqueta_dupla($part_number)]);
+}
+
+// Cadastra um part number como etiqueta dupla. Retorna true em caso de
+// sucesso, ou uma string com o erro.
+function adicionar_partnumber_etiqueta_dupla($part_number, $usuario) {
+    $normalizado = normalizar_codigo_etiqueta_dupla($part_number);
+    if ($normalizado === '') {
+        return "Informe um part number válido.";
+    }
+
+    $conn = get_auth_conn();
+    $stmt = $conn->prepare("SELECT COUNT(*) FROM partnumbers_etiqueta_dupla WHERE part_number = ?");
+    $stmt->execute([$normalizado]);
+    if ($stmt->fetchColumn() > 0) {
+        return "Este part number já está cadastrado.";
+    }
+
+    $stmt = $conn->prepare("INSERT INTO partnumbers_etiqueta_dupla (part_number, criado_em, usuario) VALUES (?, ?, ?)");
+    $stmt->execute([$normalizado, date('Y-m-d H:i:s'), $usuario]);
+
+    log_message('info', "Usuário '$usuario' cadastrou o part number '$normalizado' como etiqueta dupla (2 etiquetas contam como 1 bipagem)");
+
+    return true;
+}
+
+// Remove um part number da lista de etiqueta dupla. Retorna true em caso de
+// sucesso, ou uma string com o erro.
+function remover_partnumber_etiqueta_dupla($id, $usuario) {
+    $id = (int)$id;
+    $conn = get_auth_conn();
+
+    $stmt = $conn->prepare("SELECT * FROM partnumbers_etiqueta_dupla WHERE id = ?");
+    $stmt->execute([$id]);
+    $registro = $stmt->fetch(PDO::FETCH_ASSOC);
+    if ($registro === false) {
+        return "Registro não encontrado.";
+    }
+
+    $conn->prepare("DELETE FROM partnumbers_etiqueta_dupla WHERE id = ?")->execute([$id]);
+
+    log_message('info', "Usuário '$usuario' removeu o part number '{$registro['part_number']}' da lista de etiqueta dupla");
+
+    return true;
+}
+
+// Procura uma bipagem LIBERADA, ainda livre (sem lote), do mesmo part number
+// e do mesmo usuário, feita nos últimos $janela_minutos e que ainda não
+// recebeu sua 2ª etiqueta (etiquetas_lidas < 2) - usada para mesclar a
+// leitura da 2ª etiqueta de uma peça de etiqueta dupla em vez de criar uma
+// bipagem extra. Uma peça só agrupa até duas etiquetas: a partir da 3ª
+// leitura do mesmo part number, não há mais candidato a mesclar e uma nova
+// bipagem é criada normalmente. Retorna o registro (array) ou null.
+function buscar_bipagem_livre_recente($part_number, $usuario, $janela_minutos = 15) {
+    $conn = get_auth_conn();
+    $limite = date('Y-m-d H:i:s', strtotime("-{$janela_minutos} minutes"));
+    $stmt = $conn->prepare("
+        SELECT * FROM validacoes
+        WHERE part_number1 = ? AND usuario = ? AND resultado = 'LIBERADO' AND lote_nome IS NULL
+          AND etiquetas_lidas < 2
+          AND (data || ' ' || hora) >= ?
+        ORDER BY id DESC LIMIT 1
+    ");
+    $stmt->execute([$part_number, $usuario, $limite]);
+    $registro = $stmt->fetch(PDO::FETCH_ASSOC);
+    return $registro !== false ? $registro : null;
 }
 
 function usuario_logado() {
@@ -300,6 +422,76 @@ function criar_lote(array $ids, $usuario) {
     return ['id' => $lote_id, 'nome' => $nome, 'criado_em' => $criado_em];
 }
 
+// Adiciona bipagens (validações LIBERADAS e ainda sem lote) a um lote já
+// existente, desde que o lote não esteja assinado (finalizado/travado).
+// Retorna true em caso de sucesso, ou uma string com o erro.
+function adicionar_bipagens_lote($lote_id, array $ids, $usuario) {
+    $ids = array_values(array_unique(array_map('intval', $ids)));
+    $ids = array_filter($ids, function ($id) { return $id > 0; });
+
+    if (empty($ids)) {
+        return "Nenhuma bipagem selecionada.";
+    }
+
+    $lote = buscar_lote($lote_id);
+    if ($lote === null) {
+        return "Lote não encontrado.";
+    }
+    if ($lote['status'] === 'assinado') {
+        return "Este lote já foi assinado e não pode mais ser alterado.";
+    }
+
+    $conn = get_auth_conn();
+    $placeholders = implode(',', array_fill(0, count($ids), '?'));
+    $stmt = $conn->prepare("UPDATE validacoes SET lote_nome = ? WHERE id IN ($placeholders) AND lote_nome IS NULL AND resultado = 'LIBERADO'");
+    $stmt->execute(array_merge([$lote['nome']], $ids));
+
+    $qtd = $stmt->rowCount();
+    if ($qtd === 0) {
+        return "Nenhuma das bipagens selecionadas estava disponível (pode já ter sido movida por outro usuário).";
+    }
+
+    registrar_movimentacao_lote($lote_id, 'bipagem_adicionada', $usuario);
+    log_message('info', "Usuário '$usuario' adicionou $qtd bipagem(ns) (ids: " . implode(',', $ids) . ") ao lote '{$lote['nome']}'");
+
+    return true;
+}
+
+// Remove uma bipagem de um lote já existente (ela volta a ficar livre para
+// entrar em outro lote), desde que o lote não esteja assinado.
+// Retorna true em caso de sucesso, ou uma string com o erro.
+function remover_bipagem_lote($lote_id, $validacao_id, $usuario) {
+    $validacao_id = (int)$validacao_id;
+    if ($validacao_id <= 0) {
+        return "Bipagem inválida.";
+    }
+
+    $lote = buscar_lote($lote_id);
+    if ($lote === null) {
+        return "Lote não encontrado.";
+    }
+    if ($lote['status'] === 'assinado') {
+        return "Este lote já foi assinado e não pode mais ser alterado.";
+    }
+
+    $conn = get_auth_conn();
+
+    $stmt = $conn->prepare("SELECT * FROM validacoes WHERE id = ? AND lote_nome = ?");
+    $stmt->execute([$validacao_id, $lote['nome']]);
+    $bipagem = $stmt->fetch(PDO::FETCH_ASSOC);
+    if ($bipagem === false) {
+        return "Esta bipagem não pertence a este lote.";
+    }
+
+    $stmt = $conn->prepare("UPDATE validacoes SET lote_nome = NULL WHERE id = ?");
+    $stmt->execute([$validacao_id]);
+
+    registrar_movimentacao_lote($lote_id, 'bipagem_removida', $usuario);
+    log_message('info', "Usuário '$usuario' removeu a bipagem #$validacao_id ({$bipagem['part_number1']} / {$bipagem['part_number2']}) do lote '{$lote['nome']}'");
+
+    return true;
+}
+
 // Registra uma movimentação (mudança de status) de um lote, para o log de
 // rastreabilidade. Aceita uma conexão opcional para poder ser chamada de
 // dentro de uma transação já aberta por outra função.
@@ -312,14 +504,15 @@ function registrar_movimentacao_lote($lote_id, $acao, $usuario, $conn = null) {
 // Confirma os dados de expedição de um lote (placa, motorista, data, volume).
 // Qualquer usuário logado pode fazer isso, não precisa ser quem criou o lote.
 // Retorna true em caso de sucesso, ou uma string com o erro.
-function confirmar_dados_lote($lote_id, $usuario, $placa, $motorista, $data_expedicao, $volume) {
+function confirmar_dados_lote($lote_id, $usuario, $placa, $motorista, $data_expedicao, $numero_nota, $volume) {
     $placa = trim($placa);
     $motorista = trim($motorista);
     $data_expedicao = trim($data_expedicao);
+    $numero_nota = trim($numero_nota);
     $volume = trim($volume);
 
-    if ($placa === '' || $motorista === '' || $data_expedicao === '' || $volume === '') {
-        return "Preencha placa, motorista, data de expedição e volume carregado.";
+    if ($placa === '' || $motorista === '' || $data_expedicao === '' || $numero_nota === '' || $volume === '') {
+        return "Preencha placa, motorista, data de expedição, número da nota e volume carregado.";
     }
 
     $conn = get_auth_conn();
@@ -327,11 +520,11 @@ function confirmar_dados_lote($lote_id, $usuario, $placa, $motorista, $data_expe
 
     $stmt = $conn->prepare("
         UPDATE lotes
-        SET status = 'aguardando_assinatura', placa = ?, motorista = ?, data_expedicao = ?, volume = ?,
+        SET status = 'aguardando_assinatura', placa = ?, motorista = ?, data_expedicao = ?, numero_nota = ?, volume = ?,
             confirmado_por = ?, confirmado_em = ?
         WHERE id = ? AND status = 'criado'
     ");
-    $stmt->execute([$placa, $motorista, $data_expedicao, $volume, $usuario, $confirmado_em, $lote_id]);
+    $stmt->execute([$placa, $motorista, $data_expedicao, $numero_nota, $volume, $usuario, $confirmado_em, $lote_id]);
 
     if ($stmt->rowCount() === 0) {
         return "Este lote não está mais aguardando confirmação (pode já ter sido processado por outro usuário).";
@@ -371,6 +564,28 @@ function assinar_lote($lote_id, $usuario, $nome_assinatura, $imagem_base64) {
     registrar_movimentacao_lote($lote_id, 'assinado', $usuario);
 
     return true;
+}
+
+// Rótulo (texto + classe de badge) exibido para o status de um lote.
+// Compartilhado por dashboard.php e lote_bipagens.php.
+function rotulo_status_lote($status) {
+    switch ($status) {
+        case 'aguardando_assinatura': return ['Aguardando Assinatura', 'bg-primary'];
+        case 'assinado': return ['Assinado', 'bg-success'];
+        default: return ['Criado', 'bg-secondary'];
+    }
+}
+
+// Rótulo (texto + classe de badge) exibido para cada ação da linha do tempo
+// de movimentações de um lote (ver registrar_movimentacao_lote()).
+function rotulo_acao_movimentacao($acao) {
+    switch ($acao) {
+        case 'confirmado': return ['Dados de expedição confirmados', 'bg-primary'];
+        case 'assinado': return ['Assinado pelo motorista', 'bg-success'];
+        case 'bipagem_adicionada': return ['Bipagem(ns) adicionada(s)', 'bg-info'];
+        case 'bipagem_removida': return ['Bipagem removida', 'bg-warning text-dark'];
+        default: return ['Lote criado', 'bg-secondary'];
+    }
 }
 
 // Busca um lote pelo id. Retorna array associativo ou null se não existir.

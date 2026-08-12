@@ -23,16 +23,11 @@ require_once __DIR__ . '/xlsx_writer.php';
 require_once __DIR__ . '/parts_yorozu.php';
 require_once __DIR__ . '/codigos_equivalencia.php';
 
-// Configurações do sistema
-define('DB_FILE', 'ValidacaoPN.db');
+// Configurações do sistema - mesmo arquivo usado por auth.php (ver DB_FILE_AUTH),
+// para nunca haver divergência entre as duas conexões.
+define('DB_FILE', DB_FILE_AUTH);
 
-// ===== LOGS (gravados no banco, tabela `logs` - ver auth.php) =====
-function log_message($level, $message) {
-    $conn_logs = get_auth_conn();
-    $stmt = $conn_logs->prepare("INSERT INTO logs (nivel, mensagem, data_hora) VALUES (?, ?, ?)");
-    $stmt->execute([strtoupper($level), $message, date('Y-m-d H:i:s')]);
-}
-
+// ===== LOGS (gravados no banco, tabela `logs` - função log_message() definida em auth.php) =====
 // Inicializar logs
 log_message("info", "Sistema de validação de Part Number iniciado");
 
@@ -54,24 +49,26 @@ try {
             data TEXT,
             hora TEXT,
             usuario TEXT,
-            codigo_expedicao TEXT
+            codigo_expedicao TEXT,
+            etiquetas_lidas INTEGER NOT NULL DEFAULT 1
         )";
         $conn->exec($sql);
         log_message("info", "Tabela 'validacoes' criada com todas as colunas");
     } else {
-        // Verificar se a coluna codigo_expedicao existe
-        $coluna_existe = false;
-        foreach ($table_info as $coluna) {
-            if ($coluna['name'] === 'codigo_expedicao') {
-                $coluna_existe = true;
-                break;
+        // Adiciona colunas que ainda não existirem (bancos criados antes delas existirem)
+        $colunas_existentes = array_column($table_info, 'name');
+        $colunas_novas = [
+            'codigo_expedicao' => 'TEXT',
+            // Quantas etiquetas físicas foram lidas para esta bipagem - normalmente
+            // 1, mas peças de "etiqueta dupla" (ver auth.php) somam 2 quando a 2ª
+            // etiqueta é mesclada em vez de virar uma bipagem extra.
+            'etiquetas_lidas' => 'INTEGER NOT NULL DEFAULT 1',
+        ];
+        foreach ($colunas_novas as $nome_coluna => $definicao) {
+            if (!in_array($nome_coluna, $colunas_existentes, true)) {
+                $conn->exec("ALTER TABLE validacoes ADD COLUMN $nome_coluna $definicao");
+                log_message("info", "Coluna '$nome_coluna' adicionada à tabela 'validacoes'");
             }
-        }
-        
-        // Adicionar coluna se não existir
-        if (!$coluna_existe) {
-            $conn->exec("ALTER TABLE validacoes ADD COLUMN codigo_expedicao TEXT");
-            log_message("info", "Coluna 'codigo_expedicao' adicionada à tabela");
         }
     }
     
@@ -383,21 +380,38 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $hr = date('H:i:s');
                 $usuario = $_SESSION['usuario'] ?? 'SISTEMA';
 
-                try {
-                    $stmt = $conn->prepare("INSERT INTO validacoes (part_number1, part_number2, resultado, data, hora, usuario, codigo_expedicao) VALUES (?, ?, ?, ?, ?, ?, ?)");
-                    $stmt->execute([
-                        $part_number_esperado,
-                        $resultado_validacao['part_number_encontrado'] ?? $part_number_esperado,
-                        $resultado,
-                        $dt,
-                        $hr,
-                        $usuario,
-                        $codigo_expedicao
-                    ]);
+                // Part numbers com etiqueta dupla (ver auth.php) têm duas
+                // etiquetas físicas por peça - se a mesma pessoa acabou de
+                // bipar o mesmo part number e essa bipagem ainda está livre
+                // (sem lote), a leitura atual é a 2ª etiqueta da mesma peça:
+                // mescla com a existente em vez de criar uma bipagem extra,
+                // para não atrapalhar a contagem na hora de montar o lote.
+                $bipagem_para_mesclar = partnumber_tem_etiqueta_dupla($part_number_esperado)
+                    ? buscar_bipagem_livre_recente($part_number_esperado, $usuario)
+                    : null;
 
-                    log_message("info", "{$tag_log}VALIDAÇÃO BEM-SUCEDIDA - PartNumber Esperado: $part_number_esperado, Encontrado em: $codigo_expedicao - CARGA LIBERADA");
-                } catch(PDOException $e) {
-                    log_message("error", "Erro ao inserir no banco de dados: " . $e->getMessage());
+                if ($bipagem_para_mesclar !== null) {
+                    $conn->prepare("UPDATE validacoes SET etiquetas_lidas = etiquetas_lidas + 1 WHERE id = ?")
+                        ->execute([$bipagem_para_mesclar['id']]);
+
+                    log_message("info", "{$tag_log}ETIQUETA DUPLA - PartNumber: $part_number_esperado, 2ª etiqueta mesclada com a bipagem #{$bipagem_para_mesclar['id']} (usuário: $usuario) - não gerou bipagem extra");
+                } else {
+                    try {
+                        $stmt = $conn->prepare("INSERT INTO validacoes (part_number1, part_number2, resultado, data, hora, usuario, codigo_expedicao) VALUES (?, ?, ?, ?, ?, ?, ?)");
+                        $stmt->execute([
+                            $part_number_esperado,
+                            $resultado_validacao['part_number_encontrado'] ?? $part_number_esperado,
+                            $resultado,
+                            $dt,
+                            $hr,
+                            $usuario,
+                            $codigo_expedicao
+                        ]);
+
+                        log_message("info", "{$tag_log}VALIDAÇÃO BEM-SUCEDIDA - PartNumber Esperado: $part_number_esperado, Encontrado em: $codigo_expedicao - CARGA LIBERADA");
+                    } catch(PDOException $e) {
+                        log_message("error", "Erro ao inserir no banco de dados: " . $e->getMessage());
+                    }
                 }
 
             } else {
@@ -839,6 +853,9 @@ if (usuario_e_lider_ou_admin()) {
                             </a></li>
                             <li><a class="dropdown-item" href="leituras.php">
                                 <i class="fas fa-list-check"></i> Leituras
+                            </a></li>
+                            <li><a class="dropdown-item" href="partnumbers_duplos.php">
+                                <i class="fas fa-copy"></i> Part Numbers Etiqueta Dupla
                             </a></li>
                             <?php endif; ?>
                             <?php if (usuario_e_admin()): ?>
