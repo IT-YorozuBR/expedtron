@@ -23,6 +23,14 @@ function get_auth_conn() {
     $conn = new PDO("sqlite:" . DB_FILE_AUTH);
     $conn->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
 
+    // SQLite só permite um escritor por vez - sem isto, uma 2ª conexão tentando
+    // escrever enquanto outra segura o lock (ex: duas bipagens simultâneas)
+    // fica esperando em silêncio por até 60s (padrão do PDO), estourando o
+    // tempo máximo de execução do PHP (30s) com um timeout sem mensagem clara.
+    // Com um limite mais curto, a espera fica previsível e gera um erro
+    // tratável em vez de travar a tela.
+    $conn->exec("PRAGMA busy_timeout = 5000");
+
     $conn->exec("CREATE TABLE IF NOT EXISTS usuarios (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         usuario TEXT UNIQUE NOT NULL,
@@ -80,6 +88,28 @@ function get_auth_conn() {
     }
     if (!$tem_lote_nome) {
         $conn->exec("ALTER TABLE validacoes ADD COLUMN lote_nome TEXT");
+    }
+
+    // Índices para as buscas mais frequentes em `validacoes`, que só cresce
+    // (histórico de expedição não é limpo) - sem eles, cada consulta abaixo
+    // faz uma varredura completa da tabela:
+    // - (lote_nome, resultado): bipagens livres p/ montar lote (lotes.php,
+    //   dashboard.php) e bipagens de um lote específico (lote_nome = ?).
+    // - (part_number1, usuario, resultado): busca da bipagem livre recente
+    //   pra mesclar a 2ª etiqueta de peças de etiqueta dupla (ver
+    //   buscar_bipagem_livre_recente() abaixo), rodada a cada bipagem
+    //   liberada de um part number cadastrado como etiqueta dupla.
+    // Criados só se ainda não existirem (checagem via sqlite_master) para não
+    // rodar DDL a cada requisição - get_auth_conn() é chamada em toda página.
+    $indices_existentes_validacoes = array_column(
+        $conn->query("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'validacoes'")->fetchAll(PDO::FETCH_ASSOC),
+        'name'
+    );
+    if (!in_array('idx_validacoes_lote_resultado', $indices_existentes_validacoes, true)) {
+        $conn->exec("CREATE INDEX idx_validacoes_lote_resultado ON validacoes(lote_nome, resultado)");
+    }
+    if (!in_array('idx_validacoes_pn_usuario_resultado', $indices_existentes_validacoes, true)) {
+        $conn->exec("CREATE INDEX idx_validacoes_pn_usuario_resultado ON validacoes(part_number1, usuario, resultado)");
     }
 
     $conn->exec("CREATE TABLE IF NOT EXISTS lotes (
@@ -230,23 +260,44 @@ function remover_partnumber_etiqueta_dupla($id, $usuario) {
 }
 
 // Procura uma bipagem LIBERADA, ainda livre (sem lote), do mesmo part number
-// e do mesmo usuário, feita nos últimos $janela_minutos e que ainda não
-// recebeu sua 2ª etiqueta (etiquetas_lidas < 2) - usada para mesclar a
-// leitura da 2ª etiqueta de uma peça de etiqueta dupla em vez de criar uma
-// bipagem extra. Uma peça só agrupa até duas etiquetas: a partir da 3ª
-// leitura do mesmo part number, não há mais candidato a mesclar e uma nova
-// bipagem é criada normalmente. Retorna o registro (array) ou null.
-function buscar_bipagem_livre_recente($part_number, $usuario, $janela_minutos = 15) {
+// e do mesmo usuário, que ainda não recebeu sua 2ª etiqueta (etiquetas_lidas
+// < 2) - usada para mesclar a leitura da 2ª etiqueta de uma peça de etiqueta
+// dupla em vez de criar uma bipagem extra. Sem limite de tempo: não importa
+// quanto tempo passou entre a 1ª e a 2ª etiqueta, contanto que a bipagem
+// ainda esteja livre (sem lote) e com menos de 2 etiquetas - continua sendo
+// tratada como a mesma peça. Uma peça só agrupa até duas etiquetas: a 3ª
+// leitura do mesmo part number/usuário é bloqueada (ver
+// buscar_bipagem_completa_recente() e o uso em Expedicao.php). Retorna o
+// registro (array) ou null.
+function buscar_bipagem_livre_recente($part_number, $usuario) {
     $conn = get_auth_conn();
-    $limite = date('Y-m-d H:i:s', strtotime("-{$janela_minutos} minutes"));
     $stmt = $conn->prepare("
         SELECT * FROM validacoes
         WHERE part_number1 = ? AND usuario = ? AND resultado = 'LIBERADO' AND lote_nome IS NULL
           AND etiquetas_lidas < 2
-          AND (data || ' ' || hora) >= ?
         ORDER BY id DESC LIMIT 1
     ");
-    $stmt->execute([$part_number, $usuario, $limite]);
+    $stmt->execute([$part_number, $usuario]);
+    $registro = $stmt->fetch(PDO::FETCH_ASSOC);
+    return $registro !== false ? $registro : null;
+}
+
+// Procura uma bipagem LIBERADA já COMPLETA (etiquetas_lidas >= 2) do mesmo
+// part number e do mesmo usuário - usada para bloquear a leitura de uma 3ª
+// etiqueta física de um part number de etiqueta dupla, que já teve suas 2
+// etiquetas contabilizadas. Sem limite de tempo, pelo mesmo motivo de
+// buscar_bipagem_livre_recente(): uma peça de etiqueta dupla não deve nunca
+// ganhar uma 3ª etiqueta contabilizada, não importa quanto tempo passou.
+// Retorna o registro (array) ou null.
+function buscar_bipagem_completa_recente($part_number, $usuario) {
+    $conn = get_auth_conn();
+    $stmt = $conn->prepare("
+        SELECT * FROM validacoes
+        WHERE part_number1 = ? AND usuario = ? AND resultado = 'LIBERADO'
+          AND etiquetas_lidas >= 2
+        ORDER BY id DESC LIMIT 1
+    ");
+    $stmt->execute([$part_number, $usuario]);
     $registro = $stmt->fetch(PDO::FETCH_ASSOC);
     return $registro !== false ? $registro : null;
 }
