@@ -8,7 +8,7 @@ exigir_lider();
 $conn = get_auth_conn();
 
 $filtro_resultado = $_GET['resultado'] ?? '';
-if (!in_array($filtro_resultado, ['LIBERADO', 'REJEITADO'], true)) {
+if (!in_array($filtro_resultado, ['LIBERADO', 'REJEITADO', 'DUPLICADO'], true)) {
     $filtro_resultado = '';
 }
 
@@ -169,6 +169,19 @@ function leituras_url_sem($chaves) {
         .filtro-check-item label {
             cursor: pointer;
         }
+        .filtro-toggle {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            cursor: pointer;
+            user-select: none;
+        }
+        .filtro-toggle-icon {
+            transition: transform 0.2s ease;
+        }
+        .filtro-toggle[aria-expanded="true"] .filtro-toggle-icon {
+            transform: rotate(180deg);
+        }
     </style>
 </head>
 <body>
@@ -189,6 +202,15 @@ function leituras_url_sem($chaves) {
 
     <div class="container">
         <div class="card mb-3">
+            <div class="card-header filtro-toggle" role="button" data-bs-toggle="collapse" data-bs-target="#filtrosLeituras" aria-expanded="<?php echo $tem_filtro_ativo ? 'true' : 'false'; ?>" aria-controls="filtrosLeituras">
+                <span><i class="fas fa-filter"></i> Filtros
+                    <?php if ($tem_filtro_ativo): ?>
+                    <span class="badge bg-primary ms-1">ativos</span>
+                    <?php endif; ?>
+                </span>
+                <i class="fas fa-chevron-down filtro-toggle-icon"></i>
+            </div>
+            <div class="collapse<?php echo $tem_filtro_ativo ? ' show' : ''; ?>" id="filtrosLeituras">
             <div class="card-body">
                 <form method="GET" action="" class="row g-3 align-items-end">
                     <div class="col-12 col-md-3">
@@ -284,6 +306,7 @@ function leituras_url_sem($chaves) {
                             <a href="?<?php echo htmlspecialchars(http_build_query(array_merge($_GET, ['resultado' => '']))); ?>" class="btn btn-sm <?php echo $filtro_resultado === '' ? 'btn-secondary' : 'btn-outline-secondary'; ?>">Todas</a>
                             <a href="?<?php echo htmlspecialchars(http_build_query(array_merge($_GET, ['resultado' => 'LIBERADO']))); ?>" class="btn btn-sm <?php echo $filtro_resultado === 'LIBERADO' ? 'btn-success' : 'btn-outline-success'; ?>">Liberadas</a>
                             <a href="?<?php echo htmlspecialchars(http_build_query(array_merge($_GET, ['resultado' => 'REJEITADO']))); ?>" class="btn btn-sm <?php echo $filtro_resultado === 'REJEITADO' ? 'btn-danger' : 'btn-outline-danger'; ?>">Rejeitadas</a>
+                            <a href="?<?php echo htmlspecialchars(http_build_query(array_merge($_GET, ['resultado' => 'DUPLICADO']))); ?>" class="btn btn-sm <?php echo $filtro_resultado === 'DUPLICADO' ? 'btn-warning' : 'btn-outline-warning'; ?>">Duplicidades</a>
                         </div>
                         <input type="hidden" name="resultado" value="<?php echo htmlspecialchars($filtro_resultado); ?>">
                         <div class="d-flex gap-2">
@@ -294,6 +317,7 @@ function leituras_url_sem($chaves) {
                         </div>
                     </div>
                 </form>
+            </div>
             </div>
         </div>
 
@@ -334,8 +358,23 @@ function leituras_url_sem($chaves) {
                             <?php foreach ($leituras as $l): ?>
                             <tr class="<?php echo $l['_colombia'] ? 'table-warning' : ''; ?>">
                                 <td><?php echo (int)$l['id']; ?></td>
+                                <?php
+                                // Tooltip de depuração: código(s) real(is) da etiqueta de produção
+                                // lida, pra comparar visualmente com o texto cadastrado em "Part
+                                // Numbers Etiqueta Dupla" quando uma leitura não é reconhecida como
+                                // etiqueta dupla mesmo o part number parecendo cadastrado certo.
+                                $titulo_codigos = 'Etiqueta produção: ' . ($l['etiqueta_producao'] !== null && $l['etiqueta_producao'] !== '' ? $l['etiqueta_producao'] : '(sem código - Colômbia ou etiqueta dupla)');
+                                if (!empty($l['etiqueta_producao_2'])) {
+                                    $titulo_codigos .= ' | Etiqueta produção 2: ' . $l['etiqueta_producao_2'];
+                                }
+                                ?>
                                 <td>
-                                    <span class="badge bg-dark"><?php echo htmlspecialchars($l['part_number1']); ?></span>
+                                    <span class="badge bg-dark" title="<?php echo htmlspecialchars($titulo_codigos); ?>"><?php echo htmlspecialchars($l['part_number1']); ?></span>
+                                    <?php if ((int)$l['eh_etiqueta_dupla'] === 1): ?>
+                                    <span class="badge bg-primary" title="Este part number está cadastrado como etiqueta dupla">
+                                        <i class="fas fa-clone"></i> Dupla
+                                    </span>
+                                    <?php endif; ?>
                                     <?php if ((int)$l['etiquetas_lidas'] > 1): ?>
                                     <span class="badge bg-info text-dark" title="<?php echo (int)$l['etiquetas_lidas']; ?> etiquetas lidas para esta peça, contadas como 1 bipagem">
                                         <i class="fas fa-copy"></i> x<?php echo (int)$l['etiquetas_lidas']; ?>
@@ -346,6 +385,8 @@ function leituras_url_sem($chaves) {
                                 <td>
                                     <?php if ($l['resultado'] === 'LIBERADO'): ?>
                                     <span class="badge bg-success">LIBERADO</span>
+                                    <?php elseif ($l['resultado'] === 'DUPLICADO'): ?>
+                                    <span class="badge bg-warning text-dark" title="Leitura bloqueada: etiqueta já tinha sido bipada e liberada antes">DUPLICADO</span>
                                     <?php else: ?>
                                     <span class="badge bg-danger">REJEITADO</span>
                                     <?php endif; ?>

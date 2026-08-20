@@ -72,16 +72,18 @@ $stmt_itens = $conn->prepare("SELECT * FROM validacoes WHERE lote_nome = ? ORDER
 $stmt_itens->execute([$lote['nome']]);
 $itens_lote = $stmt_itens->fetchAll(PDO::FETCH_ASSOC);
 
-// Bipagens livres disponíveis para adicionar (mesmo critério de lotes.php)
-$total_livres = (int)$conn->query("SELECT COUNT(*) FROM validacoes WHERE lote_nome IS NULL AND resultado = 'LIBERADO'")->fetchColumn();
-$opcoes_tamanho_pagina = [50, 100, 300, 1000];
-$pg = paginacao_calcular($total_livres, $opcoes_tamanho_pagina, 100);
+// Bipagens livres disponíveis para adicionar (mesmo critério de lotes.php),
+// agrupadas por part number - ver comentário equivalente em lotes.php sobre
+// por que buscar todas de uma vez (sem LIMIT no SQL) é seguro aqui.
+$bipagens_livres_todas = $conn->query("SELECT * FROM validacoes WHERE lote_nome IS NULL AND resultado = 'LIBERADO' AND elegivel_lote = 1 ORDER BY id DESC")->fetchAll(PDO::FETCH_ASSOC);
+$total_livres = count($bipagens_livres_todas);
 
-$stmt_livres = $conn->prepare("SELECT * FROM validacoes WHERE lote_nome IS NULL AND resultado = 'LIBERADO' ORDER BY id DESC LIMIT ? OFFSET ?");
-$stmt_livres->bindValue(1, $pg['tamanho_pagina'], PDO::PARAM_INT);
-$stmt_livres->bindValue(2, $pg['offset'], PDO::PARAM_INT);
-$stmt_livres->execute();
-$bipagens_livres = $stmt_livres->fetchAll(PDO::FETCH_ASSOC);
+$grupos_livres = agrupar_por_part_number($bipagens_livres_todas);
+$total_grupos_livres = count($grupos_livres);
+
+$opcoes_tamanho_pagina = [25, 50, 100, 300];
+$pg = paginacao_calcular($total_grupos_livres, $opcoes_tamanho_pagina, 50);
+$grupos_livres_pagina = array_slice($grupos_livres, $pg['offset'], $pg['tamanho_pagina'], true);
 
 list($rotulo_status, $classe_status) = rotulo_status_lote($lote['status']);
 ?>
@@ -152,6 +154,23 @@ list($rotulo_status, $classe_status) = rotulo_status_lote($lote['status']);
         }
         tr.marcado-adicionar {
             background-color: #eafaf1 !important;
+        }
+        .grupo-header {
+            background-color: #f8f9fa;
+        }
+        .grupo-header td[role="button"] {
+            cursor: pointer;
+            user-select: none;
+        }
+        .grupo-toggle-icon {
+            transition: transform 0.2s ease;
+            color: #6c757d;
+        }
+        .grupo-header td[aria-expanded="true"] .grupo-toggle-icon {
+            transform: rotate(90deg);
+        }
+        .grupo-subtabela {
+            background-color: white;
         }
     </style>
 </head>
@@ -250,22 +269,43 @@ list($rotulo_status, $classe_status) = rotulo_status_lote($lote['status']);
 
             <?php paginacao_html($pg['pagina_atual'], $pg['total_paginas'], $pg['tamanho_pagina'], $opcoes_tamanho_pagina); ?>
 
+            <?php
+            function lote_bipagens_renderizar_linha($b) {
+                $identificacao_yorozu = identificar_part_number_yorozu($b['part_number1'], $b['part_number2']);
+                ?>
+                <tr class="linha-item">
+                    <td>
+                        <input type="checkbox" class="form-check-input chk-adicionar" name="adicionar_ids[]" value="<?php echo (int)$b['id']; ?>">
+                    </td>
+                    <td><?php echo (int)$b['id']; ?></td>
+                    <td><span class="badge bg-dark"><?php echo htmlspecialchars($b['part_number1']); ?></span></td>
+                    <td><span class="badge bg-secondary"><?php echo htmlspecialchars($b['part_number2']); ?></span></td>
+                    <td><?php echo htmlspecialchars($identificacao_yorozu['descricao'] ?? '-'); ?></td>
+                    <td><?php echo htmlspecialchars($identificacao_yorozu['cliente'] ?? '-'); ?></td>
+                    <td><?php echo htmlspecialchars($b['data']); ?></td>
+                    <td><?php echo htmlspecialchars($b['hora']); ?></td>
+                    <td><?php echo htmlspecialchars($b['usuario']); ?></td>
+                </tr>
+                <?php
+            }
+            ?>
+
             <div class="card">
                 <div class="card-header d-flex justify-content-between align-items-center flex-wrap gap-2">
-                    <span class="fw-bold"><i class="fas fa-list"></i> Bipagens sem Lote — página <?php echo $pg['pagina_atual']; ?> de <?php echo $pg['total_paginas']; ?> (<?php echo $total_livres; ?> no total)</span>
+                    <span class="fw-bold"><i class="fas fa-list"></i> Bipagens sem Lote, agrupadas por Part Number — página <?php echo $pg['pagina_atual']; ?> de <?php echo $pg['total_paginas']; ?> (<?php echo $total_grupos_livres; ?> part number(s), <?php echo $total_livres; ?> no total)</span>
                     <div class="form-check mb-0">
                         <input type="checkbox" class="form-check-input" id="selecionarTodos">
                         <label class="form-check-label small" for="selecionarTodos">Selecionar todas (exibidas)</label>
                     </div>
                 </div>
                 <div class="card-body p-0">
-                    <?php if (empty($bipagens_livres)): ?>
+                    <?php if (empty($grupos_livres_pagina)): ?>
                     <div class="alert alert-info m-3 mb-0 text-center">
                         <i class="fas fa-check-circle"></i> Não há bipagens livres no momento. Todas já estão em algum lote.
                     </div>
                     <?php else: ?>
                     <div class="table-responsive">
-                        <table class="table table-striped mb-0">
+                        <table class="table mb-0">
                             <thead>
                                 <tr>
                                     <th></th>
@@ -280,20 +320,30 @@ list($rotulo_status, $classe_status) = rotulo_status_lote($lote['status']);
                                 </tr>
                             </thead>
                             <tbody>
-                                <?php foreach ($bipagens_livres as $b): ?>
-                                <?php $identificacao_yorozu = identificar_part_number_yorozu($b['part_number1'], $b['part_number2']); ?>
-                                <tr class="linha-item">
+                                <?php foreach ($grupos_livres_pagina as $pn_grupo => $linhas_grupo): ?>
+                                <?php $slug_grupo = 'grupo-lb-' . md5($pn_grupo); ?>
+                                <tr class="grupo-header">
                                     <td>
-                                        <input type="checkbox" class="form-check-input chk-adicionar" name="adicionar_ids[]" value="<?php echo (int)$b['id']; ?>">
+                                        <input type="checkbox" class="form-check-input chk-grupo" title="Selecionar todas as bipagens deste part number" data-grupo="<?php echo $slug_grupo; ?>">
                                     </td>
-                                    <td><?php echo (int)$b['id']; ?></td>
-                                    <td><span class="badge bg-dark"><?php echo htmlspecialchars($b['part_number1']); ?></span></td>
-                                    <td><span class="badge bg-secondary"><?php echo htmlspecialchars($b['part_number2']); ?></span></td>
-                                    <td><?php echo htmlspecialchars($identificacao_yorozu['descricao'] ?? '-'); ?></td>
-                                    <td><?php echo htmlspecialchars($identificacao_yorozu['cliente'] ?? '-'); ?></td>
-                                    <td><?php echo htmlspecialchars($b['data']); ?></td>
-                                    <td><?php echo htmlspecialchars($b['hora']); ?></td>
-                                    <td><?php echo htmlspecialchars($b['usuario']); ?></td>
+                                    <td colspan="8" role="button" data-bs-toggle="collapse" data-bs-target="#<?php echo $slug_grupo; ?>" aria-expanded="false" aria-controls="<?php echo $slug_grupo; ?>">
+                                        <i class="fas fa-chevron-right grupo-toggle-icon"></i>
+                                        <span class="badge bg-dark fs-6"><?php echo htmlspecialchars($pn_grupo); ?></span>
+                                        <span class="badge bg-secondary"><?php echo count($linhas_grupo); ?> bipagem(ns)</span>
+                                    </td>
+                                </tr>
+                                <tr>
+                                    <td colspan="9" class="p-0 border-0">
+                                        <div class="collapse" id="<?php echo $slug_grupo; ?>">
+                                            <table class="table table-striped table-sm mb-0 grupo-subtabela">
+                                                <tbody>
+                                                    <?php foreach ($linhas_grupo as $b): ?>
+                                                    <?php lote_bipagens_renderizar_linha($b); ?>
+                                                    <?php endforeach; ?>
+                                                </tbody>
+                                            </table>
+                                        </div>
+                                    </td>
                                 </tr>
                                 <?php endforeach; ?>
                             </tbody>
@@ -326,6 +376,7 @@ list($rotulo_status, $classe_status) = rotulo_status_lote($lote['status']);
         const checkboxTodos = document.getElementById('selecionarTodos');
         const checkboxesAdicionar = document.querySelectorAll('.chk-adicionar');
         const checkboxesRemover = document.querySelectorAll('.chk-remover');
+        const checkboxesGrupo = document.querySelectorAll('.chk-grupo');
         const resumo = document.getElementById('resumoAlteracoes');
         const btnSalvar = document.getElementById('btnSalvar');
 
@@ -351,6 +402,7 @@ list($rotulo_status, $classe_status) = rotulo_status_lote($lote['status']);
                 chk.checked = checkboxTodos.checked;
                 chk.closest('tr').classList.toggle('marcado-adicionar', chk.checked);
             });
+            checkboxesGrupo.forEach(chk => chk.checked = checkboxTodos.checked);
             atualizarResumo();
         });
 
@@ -361,6 +413,17 @@ list($rotulo_status, $classe_status) = rotulo_status_lote($lote['status']);
 
         checkboxesRemover.forEach(chk => chk.addEventListener('change', function() {
             chk.closest('tr').classList.toggle('marcado-remover', chk.checked);
+            atualizarResumo();
+        }));
+
+        // Checkbox do cabeçalho de cada grupo: marca/desmarca todas as
+        // bipagens daquele part number de uma vez.
+        checkboxesGrupo.forEach(chkGrupo => chkGrupo.addEventListener('change', function() {
+            const container = document.getElementById(chkGrupo.dataset.grupo);
+            container?.querySelectorAll('.chk-adicionar').forEach(chk => {
+                chk.checked = chkGrupo.checked;
+                chk.closest('tr').classList.toggle('marcado-adicionar', chk.checked);
+            });
             atualizarResumo();
         }));
 

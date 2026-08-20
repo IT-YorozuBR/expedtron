@@ -265,9 +265,10 @@ function remover_partnumber_etiqueta_dupla($id, $usuario) {
 // dupla em vez de criar uma bipagem extra. Sem limite de tempo: não importa
 // quanto tempo passou entre a 1ª e a 2ª etiqueta, contanto que a bipagem
 // ainda esteja livre (sem lote) e com menos de 2 etiquetas - continua sendo
-// tratada como a mesma peça. Uma peça só agrupa até duas etiquetas: a 3ª
-// leitura do mesmo part number/usuário é bloqueada (ver
-// buscar_bipagem_completa_recente() e o uso em Expedicao.php). Retorna o
+// tratada como a mesma peça. Uma peça só agrupa até duas etiquetas: a
+// proteção contra uma 3ª leitura é feita por CÓDIGO (não por contagem do
+// part number inteiro) em Expedicao.php::ler_etiqueta_producao, para não
+// bloquear peças diferentes que compartilham o mesmo part number. Retorna o
 // registro (array) ou null.
 function buscar_bipagem_livre_recente($part_number, $usuario) {
     $conn = get_auth_conn();
@@ -275,26 +276,6 @@ function buscar_bipagem_livre_recente($part_number, $usuario) {
         SELECT * FROM validacoes
         WHERE part_number1 = ? AND usuario = ? AND resultado = 'LIBERADO' AND lote_nome IS NULL
           AND etiquetas_lidas < 2
-        ORDER BY id DESC LIMIT 1
-    ");
-    $stmt->execute([$part_number, $usuario]);
-    $registro = $stmt->fetch(PDO::FETCH_ASSOC);
-    return $registro !== false ? $registro : null;
-}
-
-// Procura uma bipagem LIBERADA já COMPLETA (etiquetas_lidas >= 2) do mesmo
-// part number e do mesmo usuário - usada para bloquear a leitura de uma 3ª
-// etiqueta física de um part number de etiqueta dupla, que já teve suas 2
-// etiquetas contabilizadas. Sem limite de tempo, pelo mesmo motivo de
-// buscar_bipagem_livre_recente(): uma peça de etiqueta dupla não deve nunca
-// ganhar uma 3ª etiqueta contabilizada, não importa quanto tempo passou.
-// Retorna o registro (array) ou null.
-function buscar_bipagem_completa_recente($part_number, $usuario) {
-    $conn = get_auth_conn();
-    $stmt = $conn->prepare("
-        SELECT * FROM validacoes
-        WHERE part_number1 = ? AND usuario = ? AND resultado = 'LIBERADO'
-          AND etiquetas_lidas >= 2
         ORDER BY id DESC LIMIT 1
     ");
     $stmt->execute([$part_number, $usuario]);
@@ -456,10 +437,11 @@ function criar_lote(array $ids, $usuario) {
         $stmt->execute([$nome, $criado_em, $usuario]);
         $lote_id = (int)$conn->lastInsertId();
 
-        // Só bipagens LIBERADAS podem entrar em um lote, mesmo que o id de
-        // uma rejeitada seja enviado manualmente na requisição.
+        // Só bipagens LIBERADAS e elegíveis podem entrar em um lote, mesmo que
+        // o id de uma rejeitada ou de um dado histórico não elegível (ver
+        // 'elegivel_lote' em Expedicao.php) seja enviado manualmente na requisição.
         $placeholders = implode(',', array_fill(0, count($ids), '?'));
-        $stmt = $conn->prepare("UPDATE validacoes SET lote_nome = ? WHERE id IN ($placeholders) AND lote_nome IS NULL AND resultado = 'LIBERADO'");
+        $stmt = $conn->prepare("UPDATE validacoes SET lote_nome = ? WHERE id IN ($placeholders) AND lote_nome IS NULL AND resultado = 'LIBERADO' AND elegivel_lote = 1");
         $stmt->execute(array_merge([$nome], $ids));
 
         registrar_movimentacao_lote($lote_id, 'criado', $usuario, $conn);
@@ -494,7 +476,7 @@ function adicionar_bipagens_lote($lote_id, array $ids, $usuario) {
 
     $conn = get_auth_conn();
     $placeholders = implode(',', array_fill(0, count($ids), '?'));
-    $stmt = $conn->prepare("UPDATE validacoes SET lote_nome = ? WHERE id IN ($placeholders) AND lote_nome IS NULL AND resultado = 'LIBERADO'");
+    $stmt = $conn->prepare("UPDATE validacoes SET lote_nome = ? WHERE id IN ($placeholders) AND lote_nome IS NULL AND resultado = 'LIBERADO' AND elegivel_lote = 1");
     $stmt->execute(array_merge([$lote['nome']], $ids));
 
     $qtd = $stmt->rowCount();
@@ -552,9 +534,13 @@ function registrar_movimentacao_lote($lote_id, $acao, $usuario, $conn = null) {
     $stmt->execute([$lote_id, $acao, $usuario, date('Y-m-d H:i:s')]);
 }
 
-// Confirma os dados de expedição de um lote (placa, motorista, data, volume).
-// Qualquer usuário logado pode fazer isso, não precisa ser quem criou o lote.
-// Retorna true em caso de sucesso, ou uma string com o erro.
+// Confirma (ou edita, se já confirmados antes) os dados de expedição de um
+// lote (placa, motorista, data, nota, volume). Qualquer usuário logado pode
+// fazer isso, não precisa ser quem criou o lote. Aceita tanto lotes ainda
+// 'criado' (1ª confirmação) quanto 'aguardando_assinatura' (edição antes da
+// assinatura do motorista) - uma vez 'assinado', o lote está travado e nem
+// chega a esta função (ver confirmar_lote.php). Retorna true em caso de
+// sucesso, ou uma string com o erro.
 function confirmar_dados_lote($lote_id, $usuario, $placa, $motorista, $data_expedicao, $numero_nota, $volume) {
     $placa = trim($placa);
     $motorista = trim($motorista);
@@ -573,12 +559,12 @@ function confirmar_dados_lote($lote_id, $usuario, $placa, $motorista, $data_expe
         UPDATE lotes
         SET status = 'aguardando_assinatura', placa = ?, motorista = ?, data_expedicao = ?, numero_nota = ?, volume = ?,
             confirmado_por = ?, confirmado_em = ?
-        WHERE id = ? AND status = 'criado'
+        WHERE id = ? AND status IN ('criado', 'aguardando_assinatura')
     ");
     $stmt->execute([$placa, $motorista, $data_expedicao, $numero_nota, $volume, $usuario, $confirmado_em, $lote_id]);
 
     if ($stmt->rowCount() === 0) {
-        return "Este lote não está mais aguardando confirmação (pode já ter sido processado por outro usuário).";
+        return "Este lote não está mais aguardando confirmação (pode já ter sido assinado ou processado por outro usuário).";
     }
 
     registrar_movimentacao_lote($lote_id, 'confirmado', $usuario);
@@ -613,6 +599,43 @@ function assinar_lote($lote_id, $usuario, $nome_assinatura, $imagem_base64) {
     }
 
     registrar_movimentacao_lote($lote_id, 'assinado', $usuario);
+
+    return true;
+}
+
+// Exclui um lote ainda não assinado (não concluído). As bipagens que
+// pertenciam a ele voltam a ficar livres (lote_nome = NULL), disponíveis
+// para entrar em outro lote - a exclusão remove só o agrupamento, não as
+// bipagens em si. Permissão: o líder que criou o lote pode excluí-lo; o
+// admin pode excluir qualquer lote (mesmo de outro usuário) - ver
+// dashboard.php, que decide se mostra o botão. Aqui a checagem é reforçada
+// no banco (defesa contra id/ação manipulados manualmente na requisição).
+// Retorna true em caso de sucesso, ou uma string com o erro.
+function excluir_lote($lote_id, $usuario, $eh_admin) {
+    $lote = buscar_lote($lote_id);
+    if ($lote === null) {
+        return "Lote não encontrado.";
+    }
+    if ($lote['status'] === 'assinado') {
+        return "Este lote já foi assinado (concluído) e não pode mais ser excluído.";
+    }
+    if (!$eh_admin && $lote['usuario'] !== $usuario) {
+        return "Você só pode excluir lotes criados por você.";
+    }
+
+    $conn = get_auth_conn();
+    $conn->beginTransaction();
+    try {
+        $conn->prepare("UPDATE validacoes SET lote_nome = NULL WHERE lote_nome = ?")->execute([$lote['nome']]);
+        $conn->prepare("DELETE FROM lote_movimentacoes WHERE lote_id = ?")->execute([$lote_id]);
+        $conn->prepare("DELETE FROM lotes WHERE id = ?")->execute([$lote_id]);
+        $conn->commit();
+    } catch (PDOException $e) {
+        $conn->rollBack();
+        return "Erro ao excluir o lote. Tente novamente.";
+    }
+
+    log_message('info', "Usuário '$usuario' excluiu o lote '{$lote['nome']}' (criado por '{$lote['usuario']}') - bipagens voltaram a ficar sem lote");
 
     return true;
 }

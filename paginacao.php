@@ -89,3 +89,21 @@ function paginacao_calcular($total_itens, $opcoes_tamanho_pagina, $tamanho_pagin
         'offset' => $offset,
     ];
 }
+
+// Agrupa uma lista de linhas de 'validacoes' (já filtrada/ordenada) por
+// part_number1, preservando a ordem original entre grupos (pela primeira
+// aparição de cada part number) e dentro de cada grupo. Usada por
+// leituras.php, lotes.php e lote_bipagens.php para exibir listas grandes
+// retraídas por part number (um grupo por PN, expansível), em vez de uma
+// linha solta por bipagem.
+function agrupar_por_part_number(array $linhas) {
+    $grupos = [];
+    foreach ($linhas as $l) {
+        $pn = $l['part_number1'];
+        if (!isset($grupos[$pn])) {
+            $grupos[$pn] = [];
+        }
+        $grupos[$pn][] = $l;
+    }
+    return $grupos;
+}

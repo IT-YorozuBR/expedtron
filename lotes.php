@@ -20,19 +20,27 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'criar
 }
 
 // Só bipagens LIBERADAS entram em lote - as REJEITADAS não representam
-// carga expedida e não devem aparecer aqui nem poder ser agrupadas.
-$total_livres = (int)$conn->query("SELECT COUNT(*) FROM validacoes WHERE lote_nome IS NULL AND resultado = 'LIBERADO'")->fetchColumn();
+// carga expedida e não devem aparecer aqui nem poder ser agrupadas. Também
+// exclui bipagens não elegíveis (ver coluna 'elegivel_lote' em Expedicao.php)
+// - dados históricos importados de outro sistema, que não devem ser
+// misturados com bipagens novas na hora de montar um lote.
+//
+// Exibição agrupada por part number (ver agrupar_por_part_number() em
+// paginacao.php) - por isso busca TODAS as livres de uma vez (sem LIMIT no
+// SQL) e pagina por GRUPO em PHP, não por linha. Isso é seguro porque
+// 'elegivel_lote = 1' já limita o conjunto às bipagens realmente novas (o
+// histórico importado, que pode ter dezenas de milhares de linhas, nunca
+// entra aqui).
+$stmt_livres_todas = $conn->query("SELECT * FROM validacoes WHERE lote_nome IS NULL AND resultado = 'LIBERADO' AND elegivel_lote = 1 ORDER BY id DESC");
+$bipagens_livres_todas = $stmt_livres_todas->fetchAll(PDO::FETCH_ASSOC);
+$total_livres = count($bipagens_livres_todas);
 
-// Com histórico grande, renderizar todas as bipagens livres de uma vez trava
-// o navegador (uma checkbox + listener por linha) - paginação real evita isso.
-$opcoes_tamanho_pagina = [50, 100, 300, 1000];
-$pg = paginacao_calcular($total_livres, $opcoes_tamanho_pagina, 100);
+$grupos_livres = agrupar_por_part_number($bipagens_livres_todas);
+$total_grupos_livres = count($grupos_livres);
 
-$stmt_livres = $conn->prepare("SELECT * FROM validacoes WHERE lote_nome IS NULL AND resultado = 'LIBERADO' ORDER BY id DESC LIMIT ? OFFSET ?");
-$stmt_livres->bindValue(1, $pg['tamanho_pagina'], PDO::PARAM_INT);
-$stmt_livres->bindValue(2, $pg['offset'], PDO::PARAM_INT);
-$stmt_livres->execute();
-$bipagens_livres = $stmt_livres->fetchAll(PDO::FETCH_ASSOC);
+$opcoes_tamanho_pagina = [25, 50, 100, 300];
+$pg = paginacao_calcular($total_grupos_livres, $opcoes_tamanho_pagina, 50);
+$grupos_livres_pagina = array_slice($grupos_livres, $pg['offset'], $pg['tamanho_pagina'], true);
 ?>
 <!DOCTYPE html>
 <html lang="pt-BR">
@@ -81,6 +89,23 @@ $bipagens_livres = $stmt_livres->fetchAll(PDO::FETCH_ASSOC);
             box-shadow: 0 2px 10px rgba(0,0,0,0.1);
             margin-bottom: 15px;
             z-index: 10;
+        }
+        .grupo-header {
+            background-color: #f8f9fa;
+        }
+        .grupo-header td[role="button"] {
+            cursor: pointer;
+            user-select: none;
+        }
+        .grupo-toggle-icon {
+            transition: transform 0.2s ease;
+            color: #6c757d;
+        }
+        .grupo-header td[aria-expanded="true"] .grupo-toggle-icon {
+            transform: rotate(90deg);
+        }
+        .grupo-subtabela {
+            background-color: white;
         }
     </style>
 </head>
@@ -134,18 +159,55 @@ $bipagens_livres = $stmt_livres->fetchAll(PDO::FETCH_ASSOC);
                 </div>
             </div>
 
+            <?php
+            // Renderiza a linha de UMA bipagem livre (checkbox + dados), reaproveitado
+            // dentro de cada grupo expandido.
+            function lotes_renderizar_linha($b) {
+                $identificacao_yorozu = identificar_part_number_yorozu($b['part_number1'], $b['part_number2']);
+                ?>
+                <tr>
+                    <td>
+                        <input type="checkbox" class="form-check-input chk-bipagem" name="ids[]" value="<?php echo (int)$b['id']; ?>">
+                    </td>
+                    <td><?php echo (int)$b['id']; ?></td>
+                    <td>
+                        <span class="badge bg-dark"><?php echo htmlspecialchars($b['part_number1']); ?></span>
+                        <?php if ((int)$b['etiquetas_lidas'] > 1): ?>
+                        <span class="badge bg-info text-dark" title="<?php echo (int)$b['etiquetas_lidas']; ?> etiquetas lidas para esta peça, contadas como 1 bipagem">
+                            <i class="fas fa-copy"></i> x<?php echo (int)$b['etiquetas_lidas']; ?>
+                        </span>
+                        <?php endif; ?>
+                    </td>
+                    <td><span class="badge bg-secondary"><?php echo htmlspecialchars($b['part_number2']); ?></span></td>
+                    <td>
+                        <?php if ($b['resultado'] === 'LIBERADO'): ?>
+                        <span class="badge bg-success">LIBERADO</span>
+                        <?php else: ?>
+                        <span class="badge bg-danger">REJEITADO</span>
+                        <?php endif; ?>
+                    </td>
+                    <td><?php echo htmlspecialchars($identificacao_yorozu['descricao'] ?? '-'); ?></td>
+                    <td><?php echo htmlspecialchars($identificacao_yorozu['cliente'] ?? '-'); ?></td>
+                    <td><?php echo htmlspecialchars($b['data']); ?></td>
+                    <td><?php echo htmlspecialchars($b['hora']); ?></td>
+                    <td><?php echo htmlspecialchars($b['usuario']); ?></td>
+                </tr>
+                <?php
+            }
+            ?>
+
             <div class="card">
                 <div class="card-header fw-bold">
-                    <i class="fas fa-list"></i> Bipagens sem Lote — página <?php echo $pg['pagina_atual']; ?> de <?php echo $pg['total_paginas']; ?> (<?php echo $total_livres; ?> no total)
+                    <i class="fas fa-list"></i> Bipagens sem Lote, agrupadas por Part Number — página <?php echo $pg['pagina_atual']; ?> de <?php echo $pg['total_paginas']; ?> (<?php echo $total_grupos_livres; ?> part number(s), <?php echo $total_livres; ?> bipagem(ns) no total)
                 </div>
                 <div class="card-body p-0">
-                    <?php if (empty($bipagens_livres)): ?>
+                    <?php if (empty($grupos_livres_pagina)): ?>
                     <div class="alert alert-info m-3 mb-0 text-center">
                         <i class="fas fa-check-circle"></i> Não há bipagens livres no momento. Todas já estão em algum lote.
                     </div>
                     <?php else: ?>
                     <div class="table-responsive">
-                        <table class="table table-striped mb-0">
+                        <table class="table mb-0">
                             <thead>
                                 <tr>
                                     <th></th>
@@ -161,34 +223,30 @@ $bipagens_livres = $stmt_livres->fetchAll(PDO::FETCH_ASSOC);
                                 </tr>
                             </thead>
                             <tbody>
-                                <?php foreach ($bipagens_livres as $b): ?>
-                                <?php $identificacao_yorozu = identificar_part_number_yorozu($b['part_number1'], $b['part_number2']); ?>
+                                <?php foreach ($grupos_livres_pagina as $pn_grupo => $linhas_grupo): ?>
+                                <?php $slug_grupo = 'grupo-lote-' . md5($pn_grupo); ?>
+                                <tr class="grupo-header">
+                                    <td>
+                                        <input type="checkbox" class="form-check-input chk-grupo" title="Selecionar todas as bipagens deste part number" data-grupo="<?php echo $slug_grupo; ?>">
+                                    </td>
+                                    <td colspan="9" role="button" data-bs-toggle="collapse" data-bs-target="#<?php echo $slug_grupo; ?>" aria-expanded="false" aria-controls="<?php echo $slug_grupo; ?>">
+                                        <i class="fas fa-chevron-right grupo-toggle-icon"></i>
+                                        <span class="badge bg-dark fs-6"><?php echo htmlspecialchars($pn_grupo); ?></span>
+                                        <span class="badge bg-secondary"><?php echo count($linhas_grupo); ?> bipagem(ns)</span>
+                                    </td>
+                                </tr>
                                 <tr>
-                                    <td>
-                                        <input type="checkbox" class="form-check-input chk-bipagem" name="ids[]" value="<?php echo (int)$b['id']; ?>">
+                                    <td colspan="10" class="p-0 border-0">
+                                        <div class="collapse" id="<?php echo $slug_grupo; ?>">
+                                            <table class="table table-striped table-sm mb-0 grupo-subtabela">
+                                                <tbody>
+                                                    <?php foreach ($linhas_grupo as $b): ?>
+                                                    <?php lotes_renderizar_linha($b); ?>
+                                                    <?php endforeach; ?>
+                                                </tbody>
+                                            </table>
+                                        </div>
                                     </td>
-                                    <td><?php echo (int)$b['id']; ?></td>
-                                    <td>
-                                        <span class="badge bg-dark"><?php echo htmlspecialchars($b['part_number1']); ?></span>
-                                        <?php if ((int)$b['etiquetas_lidas'] > 1): ?>
-                                        <span class="badge bg-info text-dark" title="<?php echo (int)$b['etiquetas_lidas']; ?> etiquetas lidas para esta peça, contadas como 1 bipagem">
-                                            <i class="fas fa-copy"></i> x<?php echo (int)$b['etiquetas_lidas']; ?>
-                                        </span>
-                                        <?php endif; ?>
-                                    </td>
-                                    <td><span class="badge bg-secondary"><?php echo htmlspecialchars($b['part_number2']); ?></span></td>
-                                    <td>
-                                        <?php if ($b['resultado'] === 'LIBERADO'): ?>
-                                        <span class="badge bg-success">LIBERADO</span>
-                                        <?php else: ?>
-                                        <span class="badge bg-danger">REJEITADO</span>
-                                        <?php endif; ?>
-                                    </td>
-                                    <td><?php echo htmlspecialchars($identificacao_yorozu['descricao'] ?? '-'); ?></td>
-                                    <td><?php echo htmlspecialchars($identificacao_yorozu['cliente'] ?? '-'); ?></td>
-                                    <td><?php echo htmlspecialchars($b['data']); ?></td>
-                                    <td><?php echo htmlspecialchars($b['hora']); ?></td>
-                                    <td><?php echo htmlspecialchars($b['usuario']); ?></td>
                                 </tr>
                                 <?php endforeach; ?>
                             </tbody>
@@ -206,6 +264,7 @@ $bipagens_livres = $stmt_livres->fetchAll(PDO::FETCH_ASSOC);
     <script>
         const checkboxTodos = document.getElementById('selecionarTodos');
         const checkboxesBipagens = document.querySelectorAll('.chk-bipagem');
+        const checkboxesGrupo = document.querySelectorAll('.chk-grupo');
         const contador = document.getElementById('contadorSelecionados');
         const btnCriarLote = document.getElementById('btnCriarLote');
 
@@ -217,10 +276,20 @@ $bipagens_livres = $stmt_livres->fetchAll(PDO::FETCH_ASSOC);
 
         checkboxTodos?.addEventListener('change', function() {
             checkboxesBipagens.forEach(chk => chk.checked = checkboxTodos.checked);
+            checkboxesGrupo.forEach(chk => chk.checked = checkboxTodos.checked);
             atualizarContador();
         });
 
         checkboxesBipagens.forEach(chk => chk.addEventListener('change', atualizarContador));
+
+        // Checkbox do cabeçalho de cada grupo: marca/desmarca todas as
+        // bipagens daquele part number de uma vez, sem precisar expandir o
+        // grupo pra clicar uma por uma.
+        checkboxesGrupo.forEach(chkGrupo => chkGrupo.addEventListener('change', function() {
+            const container = document.getElementById(chkGrupo.dataset.grupo);
+            container?.querySelectorAll('.chk-bipagem').forEach(chk => chk.checked = chkGrupo.checked);
+            atualizarContador();
+        }));
 
         document.getElementById('formCriarLote').addEventListener('submit', function(e) {
             const marcados = document.querySelectorAll('.chk-bipagem:checked').length;

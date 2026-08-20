@@ -5,6 +5,17 @@ exigir_lider();
 
 $conn = get_auth_conn();
 
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'excluir_lote') {
+    $resultado = excluir_lote((int)($_POST['id'] ?? 0), usuario_logado(), usuario_e_admin());
+    if ($resultado === true) {
+        $_SESSION['sucesso'] = "Lote excluído com sucesso. As bipagens voltaram a ficar disponíveis para um novo lote.";
+    } else {
+        $_SESSION['aviso'] = $resultado;
+    }
+    header('Location: dashboard.php');
+    exit;
+}
+
 $aviso = $_SESSION['aviso'] ?? null;
 $sucesso = $_SESSION['sucesso'] ?? null;
 unset($_SESSION['aviso'], $_SESSION['sucesso']);
@@ -17,6 +28,7 @@ if (!in_array($status_filtro, ['criado', 'aguardando_assinatura', 'assinado'], t
 }
 $data_de = trim($_GET['data_de'] ?? '');
 $data_ate = trim($_GET['data_ate'] ?? '');
+$tem_filtro_ativo = $busca !== '' || $status_filtro !== '' || $data_de !== '' || $data_ate !== '';
 
 $where = [];
 $params = [];
@@ -83,7 +95,7 @@ foreach ($lotes as $lote) {
     $movs_por_lote[$lote['id']] = $stmt_movs->fetchAll(PDO::FETCH_ASSOC);
 }
 
-$total_bipagens_livres = (int)$conn->query("SELECT COUNT(*) FROM validacoes WHERE lote_nome IS NULL AND resultado = 'LIBERADO'")->fetchColumn();
+$total_bipagens_livres = (int)$conn->query("SELECT COUNT(*) FROM validacoes WHERE lote_nome IS NULL AND resultado = 'LIBERADO' AND elegivel_lote = 1")->fetchColumn();
 
 ?>
 <!DOCTYPE html>
@@ -175,6 +187,19 @@ $total_bipagens_livres = (int)$conn->query("SELECT COUNT(*) FROM validacoes WHER
         .filtro-card {
             border-left: 5px solid #3498db;
         }
+        .filtro-toggle {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            cursor: pointer;
+            user-select: none;
+        }
+        .filtro-toggle-icon {
+            transition: transform 0.2s ease;
+        }
+        .filtro-toggle[aria-expanded="true"] .filtro-toggle-icon {
+            transform: rotate(180deg);
+        }
         .lote-table {
             border-radius: 10px;
             overflow: hidden;
@@ -243,6 +268,15 @@ $total_bipagens_livres = (int)$conn->query("SELECT COUNT(*) FROM validacoes WHER
         </div>
 
         <div class="card mb-3 filtro-card">
+            <div class="card-header filtro-toggle" role="button" data-bs-toggle="collapse" data-bs-target="#filtrosDashboard" aria-expanded="<?php echo $tem_filtro_ativo ? 'true' : 'false'; ?>" aria-controls="filtrosDashboard">
+                <span><i class="fas fa-filter"></i> Filtros
+                    <?php if ($tem_filtro_ativo): ?>
+                    <span class="badge bg-primary ms-1">ativos</span>
+                    <?php endif; ?>
+                </span>
+                <i class="fas fa-chevron-down filtro-toggle-icon"></i>
+            </div>
+            <div class="collapse<?php echo $tem_filtro_ativo ? ' show' : ''; ?>" id="filtrosDashboard">
             <div class="card-body">
                 <form method="GET" class="row g-2 align-items-end">
                     <div class="col-md-4 col-lg-4">
@@ -273,6 +307,7 @@ $total_bipagens_livres = (int)$conn->query("SELECT COUNT(*) FROM validacoes WHER
                         <a href="dashboard.php" class="btn btn-outline-secondary btn-sm flex-fill">Limpar</a>
                     </div>
                 </form>
+            </div>
             </div>
         </div>
 
@@ -333,6 +368,9 @@ $total_bipagens_livres = (int)$conn->query("SELECT COUNT(*) FROM validacoes WHER
                                 <i class="fas fa-clipboard-check"></i>
                             </a>
                             <?php elseif ($lote['status'] === 'aguardando_assinatura'): ?>
+                            <a href="confirmar_lote.php?id=<?php echo $lote['id']; ?>" class="btn btn-sm btn-outline-primary" title="Editar Dados">
+                                <i class="fas fa-pen"></i>
+                            </a>
                             <a href="assinar_lote.php?id=<?php echo $lote['id']; ?>" class="btn btn-sm btn-warning" title="Coletar Assinatura">
                                 <i class="fas fa-signature"></i>
                             </a>
@@ -340,6 +378,20 @@ $total_bipagens_livres = (int)$conn->query("SELECT COUNT(*) FROM validacoes WHER
                             <button class="btn btn-sm btn-outline-primary" data-bs-toggle="modal" data-bs-target="#modalLote<?php echo $lote['id']; ?>" title="Ver Detalhes">
                                 <i class="fas fa-eye"></i>
                             </button>
+                            <?php
+                            // Exclusão só para lotes não concluídos (não assinados) - o admin
+                            // pode excluir qualquer um, os demais só os que eles mesmos criaram.
+                            $pode_excluir = $lote['status'] !== 'assinado' && (usuario_e_admin() || $lote['usuario'] === usuario_logado());
+                            if ($pode_excluir):
+                            ?>
+                            <form method="POST" action="" class="d-inline" onsubmit="return confirm('Excluir o lote \'<?php echo htmlspecialchars($lote['nome'], ENT_QUOTES); ?>\'? As bipagens voltarão a ficar sem lote.');">
+                                <input type="hidden" name="action" value="excluir_lote">
+                                <input type="hidden" name="id" value="<?php echo $lote['id']; ?>">
+                                <button type="submit" class="btn btn-sm btn-outline-danger" title="Excluir Lote">
+                                    <i class="fas fa-trash"></i>
+                                </button>
+                            </form>
+                            <?php endif; ?>
                         </td>
                     </tr>
                     <?php endforeach; ?>
@@ -361,6 +413,14 @@ $total_bipagens_livres = (int)$conn->query("SELECT COUNT(*) FROM validacoes WHER
                     <div class="modal-body">
 
                         <?php if ($lote['status'] !== 'criado'): ?>
+                        <div class="d-flex justify-content-between align-items-center mb-2">
+                            <dt class="text-uppercase text-muted mb-0" style="font-size:0.75rem;">Dados de Expedição</dt>
+                            <?php if ($lote['status'] === 'aguardando_assinatura'): ?>
+                            <a href="confirmar_lote.php?id=<?php echo $lote['id']; ?>" class="btn btn-sm btn-outline-primary">
+                                <i class="fas fa-pen"></i> Editar Dados
+                            </a>
+                            <?php endif; ?>
+                        </div>
                         <div class="dados-expedicao row">
                             <div class="col-md-2">
                                 <dt>Placa</dt>

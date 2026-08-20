@@ -81,6 +81,22 @@ try {
             // sem isto, a 2ª etiqueta física nunca ficaria registrada em lugar
             // nenhum e poderia ser relida sem ser bloqueada.
             'etiqueta_producao_2' => 'TEXT',
+            // Marca se a bipagem pertence a um part number de etiqueta dupla,
+            // gravada no momento do INSERT (ver 'validar_etiqueta_expedicao'
+            // abaixo). Usada só para excluir essas linhas do índice único de
+            // 'etiqueta_producao' (ver abaixo) - part numbers de etiqueta
+            // dupla podem, em casos raros, ter peças diferentes com o mesmo
+            // código de etiqueta, e a checagem de duplicidade por código
+            // (que já as protege) é feita na aplicação, não pelo índice.
+            'eh_etiqueta_dupla' => 'INTEGER NOT NULL DEFAULT 0',
+            // Se esta bipagem pode aparecer na lista de "bipagens sem lote" (telas
+            // de criar/editar lote) para ser agrupada num lote. Todas as bipagens
+            // feitas pelo próprio sistema nascem com 1 (padrão da coluna). Usada
+            // pra excluir dados históricos importados de outro sistema (ex: leituras
+            // antigas migradas em bloco, que não devem ser misturadas com bipagens
+            // novas na hora de montar um lote) - fica 0 nesses casos, gravado
+            // diretamente no banco pelo script de importação, não pela aplicação.
+            'elegivel_lote' => 'INTEGER NOT NULL DEFAULT 1',
         ];
         foreach ($colunas_novas as $nome_coluna => $definicao) {
             if (!in_array($nome_coluna, $colunas_existentes, true)) {
@@ -114,13 +130,22 @@ try {
     // etiqueta física, quase simultâneas (dois terminais/usuários), podem
     // passar pela checagem antes de qualquer uma delas gravar no banco. Um
     // índice único parcial (só sobre linhas LIBERADO) faz o próprio SQLite
-    // recusar a 2ª gravação, fechando essa brecha. Em try/catch porque, se já
-    // existir alguma duplicata na base (ex: de antes desta trava existir), a
-    // criação falha - preferível seguir sem a trava a derrubar o sistema
-    // inteiro; fica logado para alguém limpar os dados manualmente.
-    if (!in_array('idx_validacoes_etiqueta_producao_unica', $indices_existentes, true)) {
+    // recusar a 2ª gravação, fechando essa brecha. Exclui linhas de etiqueta
+    // dupla (eh_etiqueta_dupla = 0) porque, para essas, o mesmo código pode
+    // legitimamente aparecer em até 2 peças diferentes (ver comentário da
+    // coluna) - a proteção contra duplicidade delas fica só na aplicação (ver
+    // 'ler_etiqueta_producao'), sem essa trava de banco como backstop de
+    // corrida. Em try/catch porque, se já existir alguma duplicata na base
+    // (ex: de antes desta trava existir), a criação falha - preferível seguir
+    // sem a trava a derrubar o sistema inteiro; fica logado para alguém
+    // limpar os dados manualmente.
+    // "_v2": nome novo porque o predicado mudou (antes não filtrava
+    // eh_etiqueta_dupla) - força recriar em bancos que já tinham o índice
+    // antigo, que fica órfão e é removido explicitamente.
+    if (!in_array('idx_validacoes_etiqueta_producao_unica_v2', $indices_existentes, true)) {
         try {
-            $conn->exec("CREATE UNIQUE INDEX idx_validacoes_etiqueta_producao_unica ON validacoes(etiqueta_producao) WHERE resultado = 'LIBERADO' AND etiqueta_producao IS NOT NULL AND etiqueta_producao != ''");
+            $conn->exec("DROP INDEX IF EXISTS idx_validacoes_etiqueta_producao_unica");
+            $conn->exec("CREATE UNIQUE INDEX idx_validacoes_etiqueta_producao_unica_v2 ON validacoes(etiqueta_producao) WHERE resultado = 'LIBERADO' AND etiqueta_producao IS NOT NULL AND etiqueta_producao != '' AND eh_etiqueta_dupla = 0");
         } catch (PDOException $e) {
             log_message("error", "Não foi possível criar o índice único de etiqueta de produção (provável duplicata já existente na base): " . $e->getMessage());
         }
@@ -363,21 +388,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 break;
             }
 
-            // Part numbers de etiqueta dupla (ver auth.php) esperam exatamente 2
-            // etiquetas físicas por peça. Se as 2 já foram lidas (mesclada uma na
-            // outra, ver 'validar_etiqueta_expedicao' abaixo) pelo mesmo usuário
-            // dentro da janela de tempo, uma 3ª leitura do mesmo part number é
-            // bloqueada aqui - do contrário viraria uma bipagem extra avulsa em vez
-            // de ser tratada como duplicidade, igual às etiquetas normais.
-            if (partnumber_tem_etiqueta_dupla($part_number)) {
-                $usuario_atual = $_SESSION['usuario'] ?? 'SISTEMA';
-                if (buscar_bipagem_completa_recente($part_number, $usuario_atual) !== null) {
-                    $_SESSION['aviso'] = "Este part number é cadastrado como etiqueta dupla e já teve suas 2 etiquetas lidas. Não é permitido ler uma 3ª etiqueta.";
-                    log_message("warning", "Tentativa de ler uma 3ª etiqueta de part number com etiqueta dupla já completo - PartNumber: $part_number, Usuário: $usuario_atual");
-                    break;
-                }
-            }
-
             // Códigos curtos de equivalência (Colômbia, ver eh_codigo_equivalencia_exato())
             // são, por definição, só o Part Number - sem nenhum campo extra (número de
             // série, lote, etc.) que diferencie uma peça física da outra. Diferente das
@@ -388,29 +398,60 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             // diferenciar peças físicas a partir desse código, o fluxo Colômbia fica sem
             // essa proteção específica.
             $eh_codigo_curto_sem_serial = strlen($etiqueta) < 13;
+            $eh_dupla = partnumber_tem_etiqueta_dupla($part_number);
 
             // Impede reler a MESMA etiqueta de produção (código completo, com número
-            // de série) que já foi bipada e liberada com sucesso. Pulada também para
-            // part numbers de etiqueta dupla: nem toda peça de etiqueta dupla tem
-            // número de série diferenciando as 2 etiquetas físicas - em muitos casos as
-            // 2 etiquetas são o código EXATAMENTE IGUAL. Pra essas peças, a única
-            // proteção contra duplicidade é a contagem (1ª libera, 2ª mescla, 3ª
-            // bloqueia - ver checagem acima), não o conteúdo do código.
-            if (!$eh_codigo_curto_sem_serial && !partnumber_tem_etiqueta_dupla($part_number)) {
+            // de série) que já foi bipada e liberada com sucesso.
+            //
+            // Part numbers de etiqueta dupla (ver auth.php) esperam até 2 leituras
+            // do MESMO código físico por peça (1ª libera, 2ª mescla - ver
+            // 'validar_etiqueta_expedicao' abaixo). A checagem por CÓDIGO (não por
+            // contagem "global" do part number) é o que permite isso: uma 2ª leitura
+            // do código já visto é a 2ª etiqueta legítima da mesma peça; só a partir
+            // da 3ª leitura DESSE MESMO CÓDIGO é que vira duplicidade de verdade.
+            // Uma peça DIFERENTE do mesmo part number, com um código de etiqueta
+            // diferente, nunca esbarra nessa checagem (é tratada como peça nova),
+            // ao contrário da versão anterior desta checagem, que bloqueava pela
+            // contagem do part number inteiro e impedia liberar qualquer peça nova
+            // depois da primeira.
+            if (!$eh_codigo_curto_sem_serial) {
             try {
-                $stmt_duplicata = $conn->prepare("SELECT COUNT(*) FROM validacoes WHERE (etiqueta_producao = ? OR etiqueta_producao_2 = ?) AND resultado = 'LIBERADO'");
+                $stmt_duplicata = $conn->prepare("SELECT etiquetas_lidas FROM validacoes WHERE (etiqueta_producao = ? OR etiqueta_producao_2 = ?) AND resultado = 'LIBERADO' ORDER BY id DESC LIMIT 1");
                 $stmt_duplicata->execute([$etiqueta, $etiqueta]);
-                $ja_liberada = $stmt_duplicata->fetchColumn() > 0;
+                $linha_existente = $stmt_duplicata->fetch(PDO::FETCH_ASSOC);
                 // Sem isto, o statement fica com o cursor aberto (mesmo após
-                // fetchColumn()) segurando um lock de leitura nesta conexão até o
+                // fetch()) segurando um lock de leitura nesta conexão até o
                 // fim da requisição - como Expedicao.php usa uma conexão PDO
                 // separada da de auth.php (log_message etc.), esse lock preso
                 // bloqueava a próxima escrita na OUTRA conexão por até
                 // busy_timeout inteiro, travando a tela sem necessidade.
                 $stmt_duplicata->closeCursor();
-                if ($ja_liberada) {
+
+                $ja_bloqueado = $linha_existente !== false
+                    && (!$eh_dupla || (int)$linha_existente['etiquetas_lidas'] >= 2);
+
+                if ($ja_bloqueado) {
                     $_SESSION['aviso'] = "Esta etiqueta de produção já foi bipada e liberada anteriormente. Não é permitido ler a mesma etiqueta duas vezes.";
-                    log_message("warning", "Tentativa de reler etiqueta de produção já liberada - Código: $etiqueta, PartNumber: $part_number, Usuário: " . ($_SESSION['usuario'] ?? 'SISTEMA'));
+                    // Loga também eh_dupla e etiquetas_lidas encontradas - útil pra
+                    // diferenciar duplicidade de verdade de um part number que
+                    // deveria estar cadastrado como etiqueta dupla mas não foi
+                    // reconhecido como tal (ex: texto cadastrado não bate 100% com
+                    // o Part Number extraído da etiqueta).
+                    $usuario_bloqueio = $_SESSION['usuario'] ?? 'SISTEMA';
+                    log_message("warning", "Tentativa de reler etiqueta de produção já liberada - Código: $etiqueta, PartNumber: $part_number, EtiquetaDupla: " . ($eh_dupla ? 'SIM' : 'NÃO') . ", EtiquetasLidasAntes: " . (int)$linha_existente['etiquetas_lidas'] . ", Usuário: $usuario_bloqueio");
+
+                    // Registra a tentativa bloqueada como uma linha em 'validacoes'
+                    // (resultado 'DUPLICADO'), igual a LIBERADO/REJEITADO - sem isso,
+                    // uma tentativa de duplicidade só existia como texto solto em
+                    // logs.php, sem aparecer em Leituras (que já tem filtro por
+                    // resultado, part number, data etc.) nem no relatório exportado.
+                    // Best-effort: se a gravação falhar, não impede o aviso ao usuário.
+                    try {
+                        $conn->prepare("INSERT INTO validacoes (part_number1, part_number2, resultado, data, hora, usuario, codigo_expedicao, etiqueta_producao, eh_etiqueta_dupla) VALUES (?, ?, 'DUPLICADO', ?, ?, ?, ?, ?, ?)")
+                            ->execute([$part_number, '-', date('Y-m-d'), date('H:i:s'), $usuario_bloqueio, '', $etiqueta, $eh_dupla ? 1 : 0]);
+                    } catch (PDOException $e) {
+                        log_message("error", "Erro ao registrar tentativa de duplicidade: " . $e->getMessage());
+                    }
                     break;
                 }
             } catch (PDOException $e) {
@@ -438,7 +479,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             ];
 
             $tag_log = $origem_colombia ? "[COLÔMBIA] " : "";
-            log_message("info", "{$tag_log}Etiqueta de produção lida - Código: $etiqueta, PartNumber: $part_number");
+            $tag_dupla = $eh_dupla ? " [ETIQUETA DUPLA]" : "";
+            log_message("info", "{$tag_log}Etiqueta de produção lida{$tag_dupla} - Código: $etiqueta, PartNumber: $part_number");
             
             // Limpar etiqueta de expedição se existir
             unset($_SESSION['etiqueta_expedicao']);
@@ -499,16 +541,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $hr = date('H:i:s');
                 $usuario = $_SESSION['usuario'] ?? 'SISTEMA';
 
-                // Códigos curtos de equivalência (Colômbia) não têm serial, e part
-                // numbers de etiqueta dupla podem ter as 2 (ou mais, entre peças
-                // diferentes ao longo do tempo) etiquetas físicas com o código
-                // IDÊNTICO - em nenhum dos dois casos o código serve pra garantir
-                // unicidade. Não gravar em etiqueta_producao/etiqueta_producao_2 nesses
-                // casos, senão o índice único (ver conexão acima) bloquearia peças
-                // LEGÍTIMAS diferentes com o mesmo código na hora do INSERT, mesmo já
-                // pulando a checagem em 'ler_etiqueta_producao'. Para etiqueta dupla, a
-                // proteção contra duplicidade real é só a contagem (etiquetas_lidas).
-                $codigo_etiqueta_para_registro = (($_SESSION['etiqueta_producao']['origem_colombia'] ?? false) || partnumber_tem_etiqueta_dupla($part_number_esperado))
+                // Códigos curtos de equivalência (Colômbia) não têm serial e não
+                // servem pra garantir unicidade - não gravar em etiqueta_producao
+                // nesse caso, senão o índice único (ver conexão acima) bloquearia
+                // peças LEGÍTIMAS diferentes com o mesmo código na hora do INSERT.
+                // Part numbers de etiqueta dupla, diferente de antes, TÊM o código
+                // gravado normalmente: é o que permite a checagem por código em
+                // 'ler_etiqueta_producao' (ao invés de por contagem do part number
+                // inteiro) - e o índice único (ver conexão acima) já exclui essas
+                // linhas via eh_etiqueta_dupla, então não há risco de um código
+                // repetido entre peças diferentes ser barrado indevidamente ali.
+                $eh_dupla_esperado = partnumber_tem_etiqueta_dupla($part_number_esperado);
+                $codigo_etiqueta_para_registro = ($_SESSION['etiqueta_producao']['origem_colombia'] ?? false)
                     ? null
                     : ($_SESSION['etiqueta_producao']['codigo_completo'] ?? '');
 
@@ -518,7 +562,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 // (sem lote), a leitura atual é a 2ª etiqueta da mesma peça:
                 // mescla com a existente em vez de criar uma bipagem extra,
                 // para não atrapalhar a contagem na hora de montar o lote.
-                $bipagem_para_mesclar = partnumber_tem_etiqueta_dupla($part_number_esperado)
+                $bipagem_para_mesclar = $eh_dupla_esperado
                     ? buscar_bipagem_livre_recente($part_number_esperado, $usuario)
                     : null;
 
@@ -529,7 +573,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     log_message("info", "{$tag_log}ETIQUETA DUPLA - PartNumber: $part_number_esperado, 2ª etiqueta mesclada com a bipagem #{$bipagem_para_mesclar['id']} (usuário: $usuario) - não gerou bipagem extra");
                 } else {
                     try {
-                        $stmt = $conn->prepare("INSERT INTO validacoes (part_number1, part_number2, resultado, data, hora, usuario, codigo_expedicao, etiqueta_producao) VALUES (?, ?, ?, ?, ?, ?, ?, ?)");
+                        $stmt = $conn->prepare("INSERT INTO validacoes (part_number1, part_number2, resultado, data, hora, usuario, codigo_expedicao, etiqueta_producao, eh_etiqueta_dupla) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)");
                         $stmt->execute([
                             $part_number_esperado,
                             $resultado_validacao['part_number_encontrado'] ?? $part_number_esperado,
@@ -538,10 +582,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                             $hr,
                             $usuario,
                             $codigo_expedicao,
-                            $codigo_etiqueta_para_registro
+                            $codigo_etiqueta_para_registro,
+                            $eh_dupla_esperado ? 1 : 0
                         ]);
 
-                        log_message("info", "{$tag_log}VALIDAÇÃO BEM-SUCEDIDA - PartNumber Esperado: $part_number_esperado, Encontrado em: $codigo_expedicao - CARGA LIBERADA");
+                        $tag_dupla = $eh_dupla_esperado ? " [ETIQUETA DUPLA - 1ª leitura]" : "";
+                        log_message("info", "{$tag_log}VALIDAÇÃO BEM-SUCEDIDA{$tag_dupla} - PartNumber Esperado: $part_number_esperado, Encontrado em: $codigo_expedicao - CARGA LIBERADA");
                     } catch(PDOException $e) {
                         // Índice único de etiqueta_producao (ver conexão acima) barrou esta
                         // gravação: outra requisição liberou a MESMA etiqueta física primeiro,
@@ -562,6 +608,16 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                             $_SESSION['resultado_validacao'] = null;
                             $_SESSION['aviso'] = "Esta etiqueta de produção já foi bipada e liberada por outra pessoa nesse instante. Não é permitido ler a mesma etiqueta duas vezes.";
                             log_message("warning", "{$tag_log}Duplicidade detectada no momento da gravação (corrida entre duas leituras simultâneas) - Código: $codigo_duplicado, PartNumber: $part_number_esperado, Usuário: $usuario");
+
+                            // Mesmo registro de tentativa bloqueada usado em 'ler_etiqueta_producao'
+                            // (ver comentário lá) - aqui é o caso raro de corrida entre 2 leituras
+                            // simultâneas da mesma etiqueta, detectado só na hora de gravar.
+                            try {
+                                $conn->prepare("INSERT INTO validacoes (part_number1, part_number2, resultado, data, hora, usuario, codigo_expedicao, etiqueta_producao, eh_etiqueta_dupla) VALUES (?, ?, 'DUPLICADO', ?, ?, ?, ?, ?, ?)")
+                                    ->execute([$part_number_esperado, '-', $dt, $hr, $usuario, $codigo_expedicao, $codigo_duplicado, $eh_dupla_esperado ? 1 : 0]);
+                            } catch (PDOException $e2) {
+                                log_message("error", "Erro ao registrar tentativa de duplicidade (corrida): " . $e2->getMessage());
+                            }
                         } else {
                             log_message("error", "Erro ao inserir no banco de dados: " . $e->getMessage());
                         }
@@ -1432,6 +1488,8 @@ if (usuario_e_lider_ou_admin()) {
                                     <td>
                                         <?php if ($validacao['resultado'] === 'LIBERADO'): ?>
                                         <span class="badge bg-success">LIBERADO</span>
+                                        <?php elseif ($validacao['resultado'] === 'DUPLICADO'): ?>
+                                        <span class="badge bg-warning text-dark">DUPLICADO</span>
                                         <?php else: ?>
                                         <span class="badge bg-danger">REJEITADO</span>
                                         <?php endif; ?>
