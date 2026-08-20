@@ -384,13 +384,11 @@ $total_bipagens_livres = (int)$conn->query("SELECT COUNT(*) FROM validacoes WHER
                             $pode_excluir = $lote['status'] !== 'assinado' && (usuario_e_admin() || $lote['usuario'] === usuario_logado());
                             if ($pode_excluir):
                             ?>
-                            <form method="POST" action="" class="d-inline" onsubmit="return confirm('Excluir o lote \'<?php echo htmlspecialchars($lote['nome'], ENT_QUOTES); ?>\'? As bipagens voltarão a ficar sem lote.');">
-                                <input type="hidden" name="action" value="excluir_lote">
-                                <input type="hidden" name="id" value="<?php echo $lote['id']; ?>">
-                                <button type="submit" class="btn btn-sm btn-outline-danger" title="Excluir Lote">
-                                    <i class="fas fa-trash"></i>
-                                </button>
-                            </form>
+                            <button type="button" class="btn btn-sm btn-outline-danger" title="Excluir Lote"
+                                    data-bs-toggle="modal" data-bs-target="#modalExcluirLote"
+                                    data-lote-id="<?php echo $lote['id']; ?>" data-lote-nome="<?php echo htmlspecialchars($lote['nome'], ENT_QUOTES); ?>">
+                                <i class="fas fa-trash"></i>
+                            </button>
                             <?php endif; ?>
                         </td>
                     </tr>
@@ -519,6 +517,39 @@ $total_bipagens_livres = (int)$conn->query("SELECT COUNT(*) FROM validacoes WHER
         <?php endif; ?>
     </div>
 
+    <!-- Modal de confirmação de exclusão de lote - único, reaproveitado por
+         todos os botões de excluir (preenchido via JS com o lote clicado) -
+         substitui o confirm() nativo do navegador. -->
+    <div class="modal fade" id="modalExcluirLote" tabindex="-1" aria-hidden="true">
+        <div class="modal-dialog">
+            <div class="modal-content">
+                <div class="modal-header border-0">
+                    <h5 class="modal-title"><i class="fas fa-triangle-exclamation text-danger"></i> Excluir Lote</h5>
+                    <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+                </div>
+                <div class="modal-body">
+                    <p class="mb-1">Tem certeza que deseja excluir o lote <strong class="lote-nome" id="modalExcluirLoteNome"></strong>?</p>
+                    <p class="text-muted small mb-0">As bipagens deste lote voltarão a ficar sem lote, disponíveis para entrar em um novo agrupamento. Esta ação não pode ser desfeita.</p>
+                </div>
+                <div class="modal-footer border-0">
+                    <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">Cancelar</button>
+                    <form method="POST" action="" id="formExcluirLote">
+                        <input type="hidden" name="action" value="excluir_lote">
+                        <input type="hidden" name="id" id="modalExcluirLoteId" value="">
+                        <button type="submit" class="btn btn-danger"><i class="fas fa-trash"></i> Excluir Lote</button>
+                    </form>
+                </div>
+            </div>
+        </div>
+    </div>
+
     <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.1.3/dist/js/bootstrap.bundle.min.js"></script>
+    <script>
+        document.getElementById('modalExcluirLote').addEventListener('show.bs.modal', function (evento) {
+            var botao = evento.relatedTarget;
+            document.getElementById('modalExcluirLoteNome').textContent = botao.dataset.loteNome;
+            document.getElementById('modalExcluirLoteId').value = botao.dataset.loteId;
+        });
+    </script>
 </body>
 </html>
