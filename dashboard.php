@@ -62,6 +62,12 @@ $pg = paginacao_calcular($total_lotes, $opcoes_tamanho_pagina, 20);
 
 // Só bipagens LIBERADAS entram em lote (ver criar_lote() em auth.php), então
 // basta contar o total - não há "liberados/rejeitados" para distinguir aqui.
+//
+// Ordenação: agrupado por status, na ordem do fluxo do lote (criado ->
+// aguardando_assinatura -> assinado), e dentro de cada grupo por data mais
+// recente primeiro - assim os lotes que ainda precisam de ação (criado,
+// aguardando_assinatura) aparecem antes dos já concluídos (assinado), o que
+// facilita achar o que falta fazer sem precisar filtrar.
 $stmt_lotes = $conn->prepare("
     SELECT l.*,
            COUNT(v.id) AS total
@@ -69,7 +75,14 @@ $stmt_lotes = $conn->prepare("
     LEFT JOIN validacoes v ON v.lote_nome = l.nome
     $where_sql
     GROUP BY l.id
-    ORDER BY l.id DESC
+    ORDER BY
+        CASE l.status
+            WHEN 'criado' THEN 1
+            WHEN 'aguardando_assinatura' THEN 2
+            WHEN 'assinado' THEN 3
+            ELSE 4
+        END,
+        l.criado_em DESC
     LIMIT ? OFFSET ?
 ");
 $i = 1;
