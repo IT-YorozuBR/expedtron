@@ -553,6 +553,16 @@ function confirmar_dados_lote($lote_id, $usuario, $placa, $motorista, $data_expe
     }
 
     $conn = get_auth_conn();
+
+    // Mesma nota não pode estar em dois lotes diferentes ao mesmo tempo -
+    // evita confusão na hora de localizar/exportar o lote pela nota.
+    $stmt_dup = $conn->prepare("SELECT nome FROM lotes WHERE numero_nota = ? AND id != ?");
+    $stmt_dup->execute([$numero_nota, $lote_id]);
+    $lote_duplicado = $stmt_dup->fetchColumn();
+    if ($lote_duplicado !== false) {
+        return "O número da nota \"$numero_nota\" já está em uso pelo lote $lote_duplicado.";
+    }
+
     $confirmado_em = date('Y-m-d H:i:s');
 
     $stmt = $conn->prepare("

@@ -1,0 +1,56 @@
+ETIQUETAS DE TESTE - Part Numbers Renault (10 caracteres, terminam em "R")
+==============================================================================
+
+Formato: "B81" + Part Number (10 caracteres) + sufixo de série. O sistema
+extrai o Part Number automaticamente reconhecendo o layout terminado em "R".
+
+Para cada part number: leia a etiqueta de produção (Passo 1), depois a
+etiqueta de expedição (Passo 2) - deve dar "CARGA LIBERADA".
+
+------------------------------------------------------------------------
+PART NUMBER: 544010169R
+------------------------------------------------------------------------
+Etiqueta de produção:
+    B81544010169R8M0023600001
+
+Etiqueta de expedição:
+    EXP-CAIXA-544010169R-LOTEA
+
+------------------------------------------------------------------------
+PART NUMBER: 544013837R
+------------------------------------------------------------------------
+Etiqueta de produção:
+    B81544013837R8M0023600002
+
+Etiqueta de expedição:
+    EXP-CAIXA-544013837R-LOTEA
+
+------------------------------------------------------------------------
+PART NUMBER: 544018158R
+------------------------------------------------------------------------
+Etiqueta de produção:
+    B81544018158R8M0023600003
+
+Etiqueta de expedição:
+    EXP-CAIXA-544018158R-LOTEA
+
+------------------------------------------------------------------------
+PART NUMBER: 545003610R
+------------------------------------------------------------------------
+Etiqueta de produção:
+    B81545003610R8M0023600004
+
+Etiqueta de expedição:
+    EXP-CAIXA-545003610R-LOTEA
+
+==============================================================================
+Cada etiqueta de produção acima só pode ser lida 1 vez (proteção contra
+duplicidade) - se quiser testar o fluxo de ETIQUETA DUPLA com algum desses
+part numbers, cadastre-o em "Part Numbers Etiqueta Dupla" ANTES de ler, e aí
+pode ler a mesma etiqueta de produção 2 vezes (a 2ª mescla com a 1ª).
+
+Se precisar de mais peças do mesmo part number (pra simular vários racks),
+troque só os últimos dígitos do código de produção (ex: ...0023600001 ->
+...0023600011), mantendo o mesmo prefixo "B81<PART NUMBER>8M00236".
+
+Este arquivo (ETIQUETAS_TESTE_RENAULT.txt) pode ser apagado depois do teste.

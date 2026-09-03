@@ -203,6 +203,36 @@ function extrair_part_number_etiqueta_producao($etiqueta) {
     return false;
 }
 
+// Verifica se o valor bipado no campo da etiqueta de PRODUÇÃO está fora do
+// formato esperado - o sinal mais comum de que o coletor mandou DUAS leituras
+// no mesmo bipe (etiquetas concatenadas sem separador), ou de que foi bipado
+// algo que não é etiqueta de produção (código de expedição, URL, número solto).
+//
+// Padrão observado em ~3.800 leituras válidas do histórico: toda etiqueta de
+// produção legítima tem entre 24 e 30 caracteres e TERMINA em "M" + 6 a 10
+// dígitos (o número de série), que aparece uma única vez. Pode haver outros
+// trechos "M<dígitos>" ANTES (código de planta etc.), por isso a checagem é
+// ancorada no FIM da string e conta só ocorrências de "M" seguido de >= 6
+// dígitos - não "quantos M tem".
+//
+// Retorna null se está no padrão, ou uma string curta com o motivo se não está.
+// NÃO se aplica a códigos curtos de equivalência (Colômbia, < 13 caracteres),
+// que por definição são só o Part Number, sem número de série - o chamador já
+// pula esta checagem nesse caso.
+function etiqueta_producao_fora_do_padrao($etiqueta) {
+    if (strlen($etiqueta) > 32) {
+        return "comprimento " . strlen($etiqueta) . " (máximo legítimo observado: 30)";
+    }
+    $n_seriais = preg_match_all('/M\d{6,}/', $etiqueta);
+    if ($n_seriais >= 2) {
+        return "contém $n_seriais números de série - parece mais de uma etiqueta no mesmo bipe";
+    }
+    if (!preg_match('/M\d{6,}$/', $etiqueta)) {
+        return "não termina em número de série (M + dígitos) - pode ter outro código colado no fim";
+    }
+    return null;
+}
+
 function validar_part_number_etiqueta_expedicao($codigo_expedicao, $part_number_esperado) {
     // Valida se o part number está contido no código de expedição
     // Campo livre - busca o part number em qualquer posição do código
@@ -400,6 +430,38 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $eh_codigo_curto_sem_serial = strlen($etiqueta) < 13;
             $eh_dupla = partnumber_tem_etiqueta_dupla($part_number);
 
+            // Etiqueta fora do formato esperado (ver etiqueta_producao_fora_do_padrao()):
+            // quase sempre é o coletor mandando duas leituras grudadas no mesmo bipe -
+            // a etiqueta concatenada nunca bate com nenhum código já gravado, então a
+            // checagem de duplicidade logo abaixo não pega, e a peça acaba contada duas
+            // vezes (foi assim que a nota id 3501/3505 foi liberada em dobro).
+            //
+            // Enquanto BLOQUEAR_ETIQUETA_FORA_PADRAO não estiver ligado, apenas registra
+            // no log e deixa passar - período de observação para confirmar que nenhuma
+            // etiqueta legítima cai na regra antes de virar bloqueio de verdade.
+            if (!$eh_codigo_curto_sem_serial) {
+                $motivo_fora_padrao = etiqueta_producao_fora_do_padrao($etiqueta);
+                if ($motivo_fora_padrao !== null) {
+                    $usuario_fp = $_SESSION['usuario'] ?? 'SISTEMA';
+                    $bloquear = getenv('BLOQUEAR_ETIQUETA_FORA_PADRAO') === '1';
+                    log_message(
+                        $bloquear ? "warning" : "info",
+                        ($bloquear ? "Etiqueta de produção fora do padrão - BLOQUEADA" : "Etiqueta de produção fora do padrão - SÓ AVISO (bloqueio desligado)")
+                        . " - Motivo: $motivo_fora_padrao, Código: $etiqueta, PartNumber: $part_number, Usuário: $usuario_fp"
+                    );
+                    if ($bloquear) {
+                        $_SESSION['aviso'] = "Etiqueta de produção fora do padrão ($motivo_fora_padrao). Bipe uma etiqueta de cada vez, só a etiqueta de produção.";
+                        try {
+                            $conn->prepare("INSERT INTO validacoes (part_number1, part_number2, resultado, data, hora, usuario, codigo_expedicao, etiqueta_producao, eh_etiqueta_dupla) VALUES (?, ?, 'DUPLICADO', ?, ?, ?, ?, ?, ?)")
+                                ->execute([$part_number, '-', date('Y-m-d'), date('H:i:s'), $usuario_fp, '', $etiqueta, $eh_dupla ? 1 : 0]);
+                        } catch (PDOException $e) {
+                            log_message("error", "Erro ao registrar etiqueta fora do padrão: " . $e->getMessage());
+                        }
+                        break;
+                    }
+                }
+            }
+
             // Impede reler a MESMA etiqueta de produção (código completo, com número
             // de série) que já foi bipada e liberada com sucesso.
             //
@@ -501,7 +563,65 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 log_message("warning", "Tentativa de validar código de expedição vazio");
                 break;
             }
-            
+
+            // A etiqueta de PRODUÇÃO nunca pode ser bipada no campo da etiqueta de
+            // EXPEDIÇÃO. A etiqueta de expedição pode (e deve) se repetir entre
+            // peças - é a mesma caixa para várias -, então NÃO se bloqueia por ela
+            // repetir; bloqueia-se apenas quando o que foi bipado aqui é, na
+            // verdade, uma etiqueta de produção. Sem isto dava para "liberar" a
+            // carga bipando de novo a própria etiqueta de produção, já que a
+            // validação abaixo só checa se o Part Number está contido no código, e
+            // a etiqueta de produção contém o Part Number - furando a checagem de
+            // duplicidade do passo 1 (ver 'ler_etiqueta_producao' acima).
+            //
+            // Normaliza igual ao passo 1 (maiúsculas, sem espaços) para bater com o
+            // código bipado na produção e com o valor gravado em etiqueta_producao.
+            $codigo_expedicao_normalizado = strtoupper(str_replace(' ', '', $codigo_expedicao));
+            $codigo_producao_atual = strtoupper(str_replace(' ', '', $_SESSION['etiqueta_producao']['codigo_completo'] ?? ''));
+            $pn_esperado_bloqueio = $_SESSION['etiqueta_producao']['part_number'];
+            $eh_dupla_bloqueio = partnumber_tem_etiqueta_dupla($pn_esperado_bloqueio);
+
+            // (a) mesma etiqueta bipada na produção e na expedição.
+            $eh_etiqueta_producao_no_campo_expedicao =
+                $codigo_producao_atual !== '' && $codigo_expedicao_normalizado === $codigo_producao_atual;
+
+            // (b) qualquer etiqueta de produção já bipada e liberada antes
+            // (inclusive as de etiqueta dupla - a leitura repetida legítima é a da
+            // etiqueta de PRODUÇÃO no passo 1, nunca no campo de expedição).
+            if (!$eh_etiqueta_producao_no_campo_expedicao) {
+                try {
+                    $stmt_prod_relida = $conn->prepare("SELECT 1 FROM validacoes WHERE (etiqueta_producao = ? OR etiqueta_producao_2 = ?) AND resultado = 'LIBERADO' LIMIT 1");
+                    $stmt_prod_relida->execute([$codigo_expedicao_normalizado, $codigo_expedicao_normalizado]);
+                    $eh_etiqueta_producao_no_campo_expedicao = $stmt_prod_relida->fetchColumn() !== false;
+                    $stmt_prod_relida->closeCursor();
+                } catch (PDOException $e) {
+                    // Banco ocupado - melhor pedir para tentar de novo do que liberar sem checar.
+                    try {
+                        log_message("error", "Erro ao checar etiqueta de produção no campo de expedição: " . $e->getMessage());
+                    } catch (PDOException $e2) {
+                        // ignora - o aviso ao usuário já vai aparecer
+                    }
+                    $_SESSION['aviso'] = "Sistema ocupado processando outra bipagem. Tente novamente em alguns segundos.";
+                    break;
+                }
+            }
+
+            if ($eh_etiqueta_producao_no_campo_expedicao) {
+                $usuario_bloqueio = $_SESSION['usuario'] ?? 'SISTEMA';
+                $_SESSION['aviso'] = "A etiqueta de produção não pode ser bipada no campo da etiqueta de expedição. Bipe a etiqueta de expedição (da caixa/carga).";
+                log_message("warning", "Etiqueta de produção bipada no campo de expedição - Código: $codigo_expedicao_normalizado, PartNumber: $pn_esperado_bloqueio, Usuário: $usuario_bloqueio");
+
+                // Mesmo registro de tentativa bloqueada usado em 'ler_etiqueta_producao'.
+                // Best-effort: se a gravação falhar, não impede o aviso ao usuário.
+                try {
+                    $conn->prepare("INSERT INTO validacoes (part_number1, part_number2, resultado, data, hora, usuario, codigo_expedicao, etiqueta_producao, eh_etiqueta_dupla) VALUES (?, ?, 'DUPLICADO', ?, ?, ?, ?, ?, ?)")
+                        ->execute([$pn_esperado_bloqueio, '-', date('Y-m-d'), date('H:i:s'), $usuario_bloqueio, '', $codigo_expedicao_normalizado, $eh_dupla_bloqueio ? 1 : 0]);
+                } catch (PDOException $e) {
+                    log_message("error", "Erro ao registrar tentativa de duplicidade (campo expedição): " . $e->getMessage());
+                }
+                break;
+            }
+
             $part_number_esperado = $_SESSION['etiqueta_producao']['part_number'];
             
             // Validar se o part number está contido no código de expedição

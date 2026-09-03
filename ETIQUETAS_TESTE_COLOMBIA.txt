@@ -1,0 +1,90 @@
+ETIQUETAS DE TESTE - Fluxo COLÔMBIA (equivalência Renault <-> Yorozu)
+==============================================================================
+
+8 pares Renault (Colômbia) <-> Yorozu (Brasil), da planilha
+codigos_yorozu_colombia.xlsx / snapshot de codigos_equivalencia.php.
+
+COMO A COLÔMBIA É DETECTADA AQUI:
+- A etiqueta de PRODUÇÃO é uma etiqueta longa normal (B81 + Part Number
+  Renault + serial). O sistema extrai o PN Renault (termina em "R").
+- A etiqueta de EXPEDIÇÃO traz o código YOROZU (Brasil, termina em "AY").
+  Como o PN Renault não aparece literalmente na etiqueta de expedição, a
+  validação cai no caminho de EQUIVALÊNCIA e marca a bipagem como [COLÔMBIA]
+  (resultado_validacao['origem'] = 'COLOMBIA').
+- Resultado gravado: part_number1 = <PN Renault>, part_number2 = <PN Yorozu>.
+- Nas telas de montagem de lote (lotes.php / lote_bipagens.php) a linha/grupo
+  passa a mostrar o PART NUMBER DO BRASIL (Yorozu) + o selo "🇨🇴 COLÔMBIA",
+  em vez do código Renault.
+
+Cada etiqueta de produção abaixo tem serial ÚNICO e só pode ser lida 1 vez
+(proteção contra releitura). São 3 peças por part number - dá para montar um
+lote com 3 unidades de cada.
+
+Para cada peça: leia a etiqueta de produção, depois a de expedição -> deve
+dar "CARGA LIBERADA (Código equivalente Colômbia)".
+
+------------------------------------------------------------------------
+1) RENAULT 758258276R   ->   BRASIL/YOROZU 54401V206AY
+------------------------------------------------------------------------
+Peça 1  Produção:  B81758258276R8M0090001   Expedição: EXP-CAIXA-54401V206AY-LOTEA
+Peça 2  Produção:  B81758258276R8M0090002   Expedição: EXP-CAIXA-54401V206AY-LOTEA
+Peça 3  Produção:  B81758258276R8M0090003   Expedição: EXP-CAIXA-54401V206AY-LOTEA
+
+------------------------------------------------------------------------
+2) RENAULT 510210646R   ->   BRASIL/YOROZU 54401U610AY
+------------------------------------------------------------------------
+Peça 1  Produção:  B81510210646R8M0090004   Expedição: EXP-CAIXA-54401U610AY-LOTEA
+Peça 2  Produção:  B81510210646R8M0090005   Expedição: EXP-CAIXA-54401U610AY-LOTEA
+Peça 3  Produção:  B81510210646R8M0090006   Expedição: EXP-CAIXA-54401U610AY-LOTEA
+
+------------------------------------------------------------------------
+3) RENAULT 544145529R   ->   BRASIL/YOROZU 54401U611AY
+------------------------------------------------------------------------
+Peça 1  Produção:  B81544145529R8M0090007   Expedição: EXP-CAIXA-54401U611AY-LOTEA
+Peça 2  Produção:  B81544145529R8M0090008   Expedição: EXP-CAIXA-54401U611AY-LOTEA
+Peça 3  Produção:  B81544145529R8M0090009   Expedição: EXP-CAIXA-54401U611AY-LOTEA
+
+------------------------------------------------------------------------
+4) RENAULT 548315238R   ->   BRASIL/YOROZU 54401Z602AY
+------------------------------------------------------------------------
+Peça 1  Produção:  B81548315238R8M0090010   Expedição: EXP-CAIXA-54401Z602AY-LOTEA
+Peça 2  Produção:  B81548315238R8M0090011   Expedição: EXP-CAIXA-54401Z602AY-LOTEA
+Peça 3  Produção:  B81548315238R8M0090012   Expedição: EXP-CAIXA-54401Z602AY-LOTEA
+
+------------------------------------------------------------------------
+5) RENAULT 548303541R   ->   BRASIL/YOROZU 54401Z603AY
+------------------------------------------------------------------------
+Peça 1  Produção:  B81548303541R8M0090013   Expedição: EXP-CAIXA-54401Z603AY-LOTEA
+Peça 2  Produção:  B81548303541R8M0090014   Expedição: EXP-CAIXA-54401Z603AY-LOTEA
+Peça 3  Produção:  B81548303541R8M0090015   Expedição: EXP-CAIXA-54401Z603AY-LOTEA
+
+------------------------------------------------------------------------
+6) RENAULT 751224729R   ->   BRASIL/YOROZU 54401W539AY
+------------------------------------------------------------------------
+Peça 1  Produção:  B81751224729R8M0090016   Expedição: EXP-CAIXA-54401W539AY-LOTEA
+Peça 2  Produção:  B81751224729R8M0090017   Expedição: EXP-CAIXA-54401W539AY-LOTEA
+Peça 3  Produção:  B81751224729R8M0090018   Expedição: EXP-CAIXA-54401W539AY-LOTEA
+
+------------------------------------------------------------------------
+7) RENAULT 751227677R   ->   BRASIL/YOROZU 54401U612AY
+------------------------------------------------------------------------
+Peça 1  Produção:  B81751227677R8M0090019   Expedição: EXP-CAIXA-54401U612AY-LOTEA
+Peça 2  Produção:  B81751227677R8M0090020   Expedição: EXP-CAIXA-54401U612AY-LOTEA
+Peça 3  Produção:  B81751227677R8M0090021   Expedição: EXP-CAIXA-54401U612AY-LOTEA
+
+------------------------------------------------------------------------
+8) RENAULT 751231623R   ->   BRASIL/YOROZU 54401U613AY
+------------------------------------------------------------------------
+Peça 1  Produção:  B81751231623R8M0090022   Expedição: EXP-CAIXA-54401U613AY-LOTEA
+Peça 2  Produção:  B81751231623R8M0090023   Expedição: EXP-CAIXA-54401U613AY-LOTEA
+Peça 3  Produção:  B81751231623R8M0090024   Expedição: EXP-CAIXA-54401U613AY-LOTEA
+
+==============================================================================
+NOTAS
+- Se a etiqueta de expedição trouxer o próprio código Renault
+  (ex: EXP-CAIXA-758258276R-LOTEA), a validação passa pelo caminho direto e a
+  bipagem NÃO é marcada como Colômbia. Use o código Yorozu (AY) na expedição
+  para exercitar o fluxo Colômbia.
+- Para mais peças do mesmo part number, incremente os últimos dígitos do
+  serial (…0090024 -> …0090025), mantendo o prefixo "B81<PN RENAULT>8M009".
+- Este arquivo pode ser apagado depois do teste.

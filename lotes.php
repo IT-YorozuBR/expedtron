@@ -2,6 +2,7 @@
 require_once __DIR__ . '/auth.php';
 require_once __DIR__ . '/paginacao.php';
 require_once __DIR__ . '/parts_yorozu.php';
+require_once __DIR__ . '/codigos_equivalencia.php';
 exigir_lider();
 
 $conn = get_auth_conn();
@@ -34,6 +35,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'criar
 $stmt_livres_todas = $conn->query("SELECT * FROM validacoes WHERE lote_nome IS NULL AND resultado = 'LIBERADO' AND elegivel_lote = 1 ORDER BY id DESC");
 $bipagens_livres_todas = $stmt_livres_todas->fetchAll(PDO::FETCH_ASSOC);
 $total_livres = count($bipagens_livres_todas);
+
+// Mapa de equivalência Renault<->Yorozu (Colômbia). Usado só para EXIBIR o PN
+// Brasil equivalente nas linhas/grupos que vieram do fluxo Colômbia - ver
+// pn_exibicao_lote() e lotes_badge_pn_producao() abaixo.
+$mapa_equivalencia = carregar_mapa_equivalencia();
 
 $grupos_livres = agrupar_por_part_number($bipagens_livres_todas);
 $total_grupos_livres = count($grupos_livres);
@@ -160,9 +166,21 @@ $grupos_livres_pagina = array_slice($grupos_livres, $pg['offset'], $pg['tamanho_
             </div>
 
             <?php
+            // Monta os badges do "Part Number Produção": normalmente só o badge
+            // escuro com o part_number1; quando a bipagem veio do fluxo Colômbia,
+            // exibe o PN Brasil equivalente + um selo "COLÔMBIA". Só exibição.
+            function lotes_badge_pn_producao($part_number1, $part_number2, $mapa_equivalencia, $classe = 'bg-dark') {
+                $info = pn_exibicao_lote($part_number1, $part_number2, $mapa_equivalencia);
+                $html = '<span class="badge ' . $classe . '">' . htmlspecialchars($info['part_number']) . '</span>';
+                if ($info['eh_colombia']) {
+                    $html .= ' <span class="badge bg-warning text-dark">🇨🇴 COLÔMBIA</span>';
+                }
+                return $html;
+            }
+
             // Renderiza a linha de UMA bipagem livre (checkbox + dados), reaproveitado
             // dentro de cada grupo expandido.
-            function lotes_renderizar_linha($b) {
+            function lotes_renderizar_linha($b, $mapa_equivalencia) {
                 $identificacao_yorozu = identificar_part_number_yorozu($b['part_number1'], $b['part_number2']);
                 ?>
                 <tr>
@@ -171,7 +189,7 @@ $grupos_livres_pagina = array_slice($grupos_livres, $pg['offset'], $pg['tamanho_
                     </td>
                     <td><?php echo (int)$b['id']; ?></td>
                     <td>
-                        <span class="badge bg-dark"><?php echo htmlspecialchars($b['part_number1']); ?></span>
+                        <?php echo lotes_badge_pn_producao($b['part_number1'], $b['part_number2'], $mapa_equivalencia); ?>
                         <?php if ((int)$b['etiquetas_lidas'] > 1): ?>
                         <span class="badge bg-info text-dark" title="<?php echo (int)$b['etiquetas_lidas']; ?> etiquetas lidas para esta peça, contadas como 1 bipagem">
                             <i class="fas fa-copy"></i> x<?php echo (int)$b['etiquetas_lidas']; ?>
@@ -225,13 +243,14 @@ $grupos_livres_pagina = array_slice($grupos_livres, $pg['offset'], $pg['tamanho_
                             <tbody>
                                 <?php foreach ($grupos_livres_pagina as $pn_grupo => $linhas_grupo): ?>
                                 <?php $slug_grupo = 'grupo-lote-' . md5($pn_grupo); ?>
+                                <?php $primeira_linha_grupo = reset($linhas_grupo); ?>
                                 <tr class="grupo-header">
                                     <td>
                                         <input type="checkbox" class="form-check-input chk-grupo" title="Selecionar todas as bipagens deste part number" data-grupo="<?php echo $slug_grupo; ?>">
                                     </td>
                                     <td colspan="9" role="button" data-bs-toggle="collapse" data-bs-target="#<?php echo $slug_grupo; ?>" aria-expanded="false" aria-controls="<?php echo $slug_grupo; ?>">
                                         <i class="fas fa-chevron-right grupo-toggle-icon"></i>
-                                        <span class="badge bg-dark fs-6"><?php echo htmlspecialchars($pn_grupo); ?></span>
+                                        <?php echo lotes_badge_pn_producao($pn_grupo, $primeira_linha_grupo['part_number2'] ?? '', $mapa_equivalencia, 'bg-dark fs-6'); ?>
                                         <span class="badge bg-secondary"><?php echo count($linhas_grupo); ?> bipagem(ns)</span>
                                     </td>
                                 </tr>
@@ -241,7 +260,7 @@ $grupos_livres_pagina = array_slice($grupos_livres, $pg['offset'], $pg['tamanho_
                                             <table class="table table-striped table-sm mb-0 grupo-subtabela">
                                                 <tbody>
                                                     <?php foreach ($linhas_grupo as $b): ?>
-                                                    <?php lotes_renderizar_linha($b); ?>
+                                                    <?php lotes_renderizar_linha($b, $mapa_equivalencia); ?>
                                                     <?php endforeach; ?>
                                                 </tbody>
                                             </table>

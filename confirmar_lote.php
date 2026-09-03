@@ -162,9 +162,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                value="<?php echo htmlspecialchars($val_volume); ?>" required>
                     </div>
 
-                    <button type="submit" class="btn btn-primary btn-lg w-100">
-                        <i class="fas fa-check"></i> <?php echo $eh_edicao ? 'Salvar Alterações' : 'Confirmar Dados'; ?>
-                    </button>
+                    <div class="d-flex gap-2">
+                        <a href="dashboard.php" class="btn btn-outline-secondary btn-lg flex-fill">
+                            <i class="fas fa-xmark"></i> Cancelar
+                        </a>
+                        <button type="submit" class="btn btn-primary btn-lg flex-fill">
+                            <i class="fas fa-check"></i> <?php echo $eh_edicao ? 'Salvar Alterações' : 'Confirmar Dados'; ?>
+                        </button>
+                    </div>
                 </form>
             </div>
         </div>

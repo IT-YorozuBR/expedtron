@@ -1,9 +1,58 @@
 <?php
 require_once __DIR__ . '/auth.php';
 require_once __DIR__ . '/paginacao.php';
+require_once __DIR__ . '/xlsx_writer.php';
 exigir_lider();
 
 $conn = get_auth_conn();
+
+// ===== EXPORTAÇÃO PARA EXCEL (lotes assinados) =====
+// Reaproveita os filtros de busca/data já aplicados na tela (exceto o de
+// status, que é forçado para "assinado"), mas ignora a paginação - traz
+// todos os lotes assinados que batem com o filtro. A Nota fica em primeiro
+// porque é o dado usado para localizar o lote depois.
+if (isset($_GET['exportar'])) {
+    $where_exp = ["l.status = 'assinado'"];
+    $params_exp = [];
+
+    $busca_exp = trim($_GET['busca'] ?? '');
+    if ($busca_exp !== '') {
+        $where_exp[] = "(l.nome LIKE ? OR l.placa LIKE ? OR l.motorista LIKE ? OR l.numero_nota LIKE ?)";
+        $termo_exp = '%' . $busca_exp . '%';
+        array_push($params_exp, $termo_exp, $termo_exp, $termo_exp, $termo_exp);
+    }
+    $data_de_exp = trim($_GET['data_de'] ?? '');
+    if ($data_de_exp !== '') {
+        $where_exp[] = "l.data_expedicao >= ?";
+        $params_exp[] = $data_de_exp;
+    }
+    $data_ate_exp = trim($_GET['data_ate'] ?? '');
+    if ($data_ate_exp !== '') {
+        $where_exp[] = "l.data_expedicao <= ?";
+        $params_exp[] = $data_ate_exp;
+    }
+
+    $stmt_exp = $conn->prepare("SELECT l.* FROM lotes l WHERE " . implode(' AND ', $where_exp) . " ORDER BY l.criado_em DESC");
+    $stmt_exp->execute($params_exp);
+    $lotes_exp = $stmt_exp->fetchAll(PDO::FETCH_ASSOC);
+
+    $linhas_exp = [
+        ['Nota', 'Criado em', 'Placa', 'Motorista', 'Volume', 'Expedição']
+    ];
+    foreach ($lotes_exp as $l) {
+        $linhas_exp[] = [
+            $l['numero_nota'] !== null ? (string)$l['numero_nota'] : '-',
+            (string)$l['criado_em'],
+            $l['placa'] !== null ? (string)$l['placa'] : '-',
+            $l['motorista'] !== null ? (string)$l['motorista'] : '-',
+            $l['volume'] !== null ? (string)$l['volume'] : '-',
+            $l['data_expedicao'] !== null ? (string)$l['data_expedicao'] : '-',
+        ];
+    }
+
+    $filename_exp = "lotes_assinados_" . date('Y-m-d_H-i-s') . ".xlsx";
+    exportar_xlsx_multiplas_planilhas(['Lotes Assinados' => $linhas_exp], $filename_exp);
+}
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'excluir_lote') {
     $resultado = excluir_lote((int)($_POST['id'] ?? 0), usuario_logado(), usuario_e_admin());
@@ -280,6 +329,16 @@ $total_bipagens_livres = (int)$conn->query("SELECT COUNT(*) FROM validacoes WHER
             </div>
         </div>
 
+        <div class="d-flex justify-content-end mb-3">
+            <a href="dashboard.php?exportar=1<?php
+                echo $busca !== '' ? '&busca=' . urlencode($busca) : '';
+                echo $data_de !== '' ? '&data_de=' . urlencode($data_de) : '';
+                echo $data_ate !== '' ? '&data_ate=' . urlencode($data_ate) : '';
+            ?>" class="btn btn-success btn-sm">
+                <i class="fas fa-file-excel"></i> Exportar Assinados (Excel)
+            </a>
+        </div>
+
         <div class="card mb-3 filtro-card">
             <div class="card-header filtro-toggle" role="button" data-bs-toggle="collapse" data-bs-target="#filtrosDashboard" aria-expanded="<?php echo $tem_filtro_ativo ? 'true' : 'false'; ?>" aria-controls="filtrosDashboard">
                 <span><i class="fas fa-filter"></i> Filtros
@@ -519,6 +578,23 @@ $total_bipagens_livres = (int)$conn->query("SELECT COUNT(*) FROM validacoes WHER
                                 </tbody>
                             </table>
                         </div>
+                    </div>
+                    <?php
+                    // Botão de ação duplicado aqui no rodapé do modal para melhorar o
+                    // fluxo do operador: assim ele segue direto para confirmar os dados
+                    // sem precisar fechar o modal e procurar o botão na linha da tabela.
+                    ?>
+                    <div class="modal-footer">
+                        <?php if ($lote['status'] === 'criado'): ?>
+                        <a href="confirmar_lote.php?id=<?php echo $lote['id']; ?>" class="btn btn-primary">
+                            <i class="fas fa-clipboard-check"></i> Confirmar Dados
+                        </a>
+                        <?php elseif ($lote['status'] === 'aguardando_assinatura'): ?>
+                        <a href="confirmar_lote.php?id=<?php echo $lote['id']; ?>" class="btn btn-outline-primary">
+                            <i class="fas fa-pen"></i> Editar Dados
+                        </a>
+                        <?php endif; ?>
+                        <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">Fechar</button>
                     </div>
                 </div>
             </div>

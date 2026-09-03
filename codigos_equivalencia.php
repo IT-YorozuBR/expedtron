@@ -130,3 +130,31 @@ function leitura_eh_colombia($part_number1, $part_number2, $mapa_equivalencia) {
 
     return false;
 }
+
+// Para as telas de montagem de lote: dado o part_number1 gravado (e,
+// opcionalmente, o part_number2), decide o que EXIBIR como "Part Number
+// Produção". Quando a bipagem veio do fluxo Colômbia, o part_number1 guardado
+// costuma ser o código Colômbia (padrão Renault); aqui devolvemos o PN Brasil
+// equivalente (padrão Yorozu, termina em 'AY') para facilitar a montagem do
+// lote. Se o próprio part_number1 já for o código Yorozu, mantemos ele.
+// Retorna ['part_number' => codigo_a_exibir, 'eh_colombia' => bool].
+// APENAS exibição - não altera nada gravado no banco nem o payload do lote,
+// que continua usando os IDs das bipagens.
+function pn_exibicao_lote($part_number1, $part_number2, $mapa_equivalencia) {
+    $pn1_norm = strtoupper(preg_replace('/[^A-Z0-9]/', '', (string)$part_number1));
+    $eh_colombia = leitura_eh_colombia($part_number1, $part_number2, $mapa_equivalencia);
+
+    if (!$eh_colombia) {
+        return ['part_number' => $part_number1, 'eh_colombia' => false];
+    }
+
+    // part_number1 já é o código Yorozu (Brasil) -> mantém; senão troca pelo
+    // equivalente Yorozu do mapa (bidirecional e normalizado).
+    if (substr($pn1_norm, -2) === 'AY') {
+        $pn_brasil = $part_number1;
+    } else {
+        $pn_brasil = $mapa_equivalencia[$pn1_norm] ?? $part_number1;
+    }
+
+    return ['part_number' => $pn_brasil, 'eh_colombia' => true];
+}

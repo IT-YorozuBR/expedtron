@@ -1,0 +1,1105 @@
+<?php
+// ===== AUTENTICAÇÃO E CONTROLE DE ACESSO =====
+// Arquivo compartilhado por login.php, logout.php, usuarios.php e pela
+// tela principal de expedição. Cria a tabela de usuários (se necessário)
+// e fornece funções de sessão/permissão.
+
+date_default_timezone_set('America/Sao_Paulo');
+
+if (session_status() === PHP_SESSION_NONE) {
+    session_start();
+}
+
+// Mapa de equivalência de códigos (Renault<->Yorozu), usado por
+// progresso_itens_esperados_lote() abaixo para casar part numbers de um
+// pedido EDI com os códigos efetivamente bipados.
+require_once __DIR__ . '/codigos_equivalencia.php';
+
+// Caminho do banco SQLite. Configurável via variável de ambiente DB_PATH
+// (usada no Docker para gravar o banco num volume fora da pasta pública),
+// com fallback para o caminho local de sempre em ambiente sem Docker.
+define('DB_FILE_AUTH', getenv('DB_PATH') ?: (__DIR__ . '/ValidacaoPN.db'));
+
+function get_auth_conn() {
+    static $conn = null;
+    if ($conn !== null) {
+        return $conn;
+    }
+    $conn = new PDO("sqlite:" . DB_FILE_AUTH);
+    $conn->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
+
+    // SQLite só permite um escritor por vez - sem isto, uma 2ª conexão tentando
+    // escrever enquanto outra segura o lock (ex: duas bipagens simultâneas)
+    // fica esperando em silêncio por até 60s (padrão do PDO), estourando o
+    // tempo máximo de execução do PHP (30s) com um timeout sem mensagem clara.
+    // Com um limite mais curto, a espera fica previsível e gera um erro
+    // tratável em vez de travar a tela.
+    $conn->exec("PRAGMA busy_timeout = 5000");
+
+    $conn->exec("CREATE TABLE IF NOT EXISTS usuarios (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        usuario TEXT UNIQUE NOT NULL,
+        senha_hash TEXT NOT NULL,
+        is_admin INTEGER NOT NULL DEFAULT 0,
+        criado_em TEXT NOT NULL
+    )");
+
+    // Perfil de acesso: 'comum' (só bipa), 'lider' (também vê lotes/dashboard/
+    // leituras/logs) ou 'admin' (tudo, incluindo gerenciar usuários). Coluna
+    // 'is_admin' é mantida só por compatibilidade com bancos antigos; quem
+    // manda agora é 'tipo'.
+    $colunas_usuarios = $conn->query("PRAGMA table_info(usuarios)")->fetchAll(PDO::FETCH_ASSOC);
+    $tem_tipo = false;
+    foreach ($colunas_usuarios as $coluna) {
+        if ($coluna['name'] === 'tipo') {
+            $tem_tipo = true;
+            break;
+        }
+    }
+    if (!$tem_tipo) {
+        $conn->exec("ALTER TABLE usuarios ADD COLUMN tipo TEXT NOT NULL DEFAULT 'comum'");
+        // Migra quem já era admin pelo campo antigo para o novo perfil.
+        $conn->exec("UPDATE usuarios SET tipo = 'admin' WHERE is_admin = 1");
+    }
+
+    // Cria o usuário admin padrão na primeira execução (se a tabela estiver vazia)
+    $total = $conn->query("SELECT COUNT(*) FROM usuarios")->fetchColumn();
+    if ($total == 0) {
+        $stmt = $conn->prepare("INSERT INTO usuarios (usuario, senha_hash, is_admin, tipo, criado_em) VALUES (?, ?, 1, 'admin', ?)");
+        $stmt->execute(['admin', password_hash('admin123', PASSWORD_DEFAULT), date('Y-m-d H:i:s')]);
+    }
+
+    // Garante que a tabela de validações (bipagens) existe, mesmo que este
+    // arquivo seja carregado antes de Expedicao.php, e que ela tenha a
+    // coluna de lote.
+    $conn->exec("CREATE TABLE IF NOT EXISTS validacoes (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        part_number1 TEXT,
+        part_number2 TEXT,
+        resultado TEXT,
+        data TEXT,
+        hora TEXT,
+        usuario TEXT,
+        codigo_expedicao TEXT,
+        lote_nome TEXT
+    )");
+    $colunas_validacoes = $conn->query("PRAGMA table_info(validacoes)")->fetchAll(PDO::FETCH_ASSOC);
+    $tem_lote_nome = false;
+    foreach ($colunas_validacoes as $coluna) {
+        if ($coluna['name'] === 'lote_nome') {
+            $tem_lote_nome = true;
+            break;
+        }
+    }
+    if (!$tem_lote_nome) {
+        $conn->exec("ALTER TABLE validacoes ADD COLUMN lote_nome TEXT");
+    }
+    // 'elegivel_lote': se a leitura pode aparecer nas telas de criar/editar lote.
+    // Também criada no init de Expedicao.php; garantida aqui para telas que não
+    // passam por lá (leituras.php, onde o admin desabilita leituras em massa).
+    $nomes_colunas_validacoes = array_column($colunas_validacoes, 'name');
+    if (!in_array('elegivel_lote', $nomes_colunas_validacoes, true)) {
+        $conn->exec("ALTER TABLE validacoes ADD COLUMN elegivel_lote INTEGER NOT NULL DEFAULT 1");
+    }
+
+    // Índices para as buscas mais frequentes em `validacoes`, que só cresce
+    // (histórico de expedição não é limpo) - sem eles, cada consulta abaixo
+    // faz uma varredura completa da tabela:
+    // - (lote_nome, resultado): bipagens livres p/ montar lote (lotes.php,
+    //   dashboard.php) e bipagens de um lote específico (lote_nome = ?).
+    // - (part_number1, usuario, resultado): busca da bipagem livre recente
+    //   pra mesclar a 2ª etiqueta de peças de etiqueta dupla (ver
+    //   buscar_bipagem_livre_recente() abaixo), rodada a cada bipagem
+    //   liberada de um part number cadastrado como etiqueta dupla.
+    // Criados só se ainda não existirem (checagem via sqlite_master) para não
+    // rodar DDL a cada requisição - get_auth_conn() é chamada em toda página.
+    $indices_existentes_validacoes = array_column(
+        $conn->query("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'validacoes'")->fetchAll(PDO::FETCH_ASSOC),
+        'name'
+    );
+    if (!in_array('idx_validacoes_lote_resultado', $indices_existentes_validacoes, true)) {
+        $conn->exec("CREATE INDEX idx_validacoes_lote_resultado ON validacoes(lote_nome, resultado)");
+    }
+    if (!in_array('idx_validacoes_pn_usuario_resultado', $indices_existentes_validacoes, true)) {
+        $conn->exec("CREATE INDEX idx_validacoes_pn_usuario_resultado ON validacoes(part_number1, usuario, resultado)");
+    }
+
+    $conn->exec("CREATE TABLE IF NOT EXISTS lotes (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        nome TEXT UNIQUE NOT NULL,
+        criado_em TEXT NOT NULL,
+        usuario TEXT NOT NULL
+    )");
+
+    // Colunas do fluxo de confirmação/assinatura (ver FLUXO_LOTES.md), adicionadas
+    // incrementalmente caso o banco já exista sem elas.
+    $colunas_lotes = $conn->query("PRAGMA table_info(lotes)")->fetchAll(PDO::FETCH_ASSOC);
+    $nomes_colunas_lotes = array_column($colunas_lotes, 'name');
+    $colunas_lotes_novas = [
+        'status' => "TEXT NOT NULL DEFAULT 'criado'",
+        'placa' => "TEXT",
+        'motorista' => "TEXT",
+        'data_expedicao' => "TEXT",
+        'numero_nota' => "TEXT",
+        'volume' => "TEXT",
+        'confirmado_por' => "TEXT",
+        'confirmado_em' => "TEXT",
+        'assinatura_nome' => "TEXT",
+        'assinatura_imagem' => "TEXT",
+        'assinado_por' => "TEXT",
+        'assinado_em' => "TEXT",
+        // Origem do lote: 'manual' (criado em lotes.php a partir de bipagens já
+        // feitas) ou 'edi' (criado a partir de upload de pedido EDI, ver
+        // upload_edi.php e lote_itens_esperados abaixo) - só para exibição.
+        'origem' => "TEXT NOT NULL DEFAULT 'manual'",
+        // Título amigável para exibição (ex.: "3 janela 27/08 · 544015RA0A, 555015RA0D"),
+        // montado na importação de NF-e a partir do texto "{num} janela {data}" do
+        // <infCpl> + os part numbers. 'nome' continua sendo o código único interno.
+        'titulo' => "TEXT",
+    ];
+    foreach ($colunas_lotes_novas as $nome_coluna => $definicao) {
+        if (!in_array($nome_coluna, $nomes_colunas_lotes, true)) {
+            $conn->exec("ALTER TABLE lotes ADD COLUMN $nome_coluna $definicao");
+        }
+    }
+
+    // Itens esperados de um lote criado a partir de um pedido EDI (ver
+    // upload_edi.php): quantidade pedida por part number, para comparar com o
+    // que foi efetivamente bipado (ver progresso_itens_esperados_lote()) antes
+    // de liberar a confirmação dos dados de expedição. Lotes criados
+    // manualmente (fluxo antigo) não têm linhas aqui.
+    $conn->exec("CREATE TABLE IF NOT EXISTS lote_itens_esperados (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        lote_id INTEGER NOT NULL,
+        part_number TEXT NOT NULL,
+        quantidade_esperada INTEGER NOT NULL,
+        numero_caixas TEXT,
+        ran_no TEXT,
+        delivery_note_no TEXT,
+        criado_em TEXT NOT NULL
+    )");
+    $indices_existentes_itens_esperados = array_column(
+        $conn->query("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'lote_itens_esperados'")->fetchAll(PDO::FETCH_ASSOC),
+        'name'
+    );
+    if (!in_array('idx_lote_itens_esperados_lote', $indices_existentes_itens_esperados, true)) {
+        $conn->exec("CREATE INDEX idx_lote_itens_esperados_lote ON lote_itens_esperados(lote_id)");
+    }
+
+    // Log de movimentações: registra cada mudança de status de um lote e
+    // qual usuário a realizou, para rastreabilidade completa (FLUXO_LOTES.md).
+    $conn->exec("CREATE TABLE IF NOT EXISTS lote_movimentacoes (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        lote_id INTEGER NOT NULL,
+        acao TEXT NOT NULL,
+        usuario TEXT NOT NULL,
+        data_hora TEXT NOT NULL
+    )");
+
+    // Logs do sistema (antes gravados em arquivo texto - migrado para o banco
+    // para permitir paginação/busca sem precisar carregar tudo na memória).
+    $conn->exec("CREATE TABLE IF NOT EXISTS logs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        nivel TEXT NOT NULL,
+        mensagem TEXT NOT NULL,
+        data_hora TEXT NOT NULL
+    )");
+
+    // Part numbers com etiqueta dupla: peças que têm duas etiquetas de
+    // produção físicas, então geram duas bipagens para o mesmo item. A 2ª
+    // bipagem do mesmo part number (mesmo usuário, pouco tempo depois) é
+    // mesclada com a 1ª em vez de virar uma bipagem extra (ver
+    // partnumber_tem_etiqueta_dupla() e buscar_bipagem_livre_recente()).
+    $conn->exec("CREATE TABLE IF NOT EXISTS partnumbers_etiqueta_dupla (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        part_number TEXT UNIQUE NOT NULL,
+        criado_em TEXT NOT NULL,
+        usuario TEXT NOT NULL
+    )");
+
+    return $conn;
+}
+
+// ===== LOGS (gravados no banco, tabela `logs`) =====
+// Compartilhado por todas as telas - qualquer ação relevante (bipagem,
+// criação/edição de lote, etc.) deve passar por aqui para ficar rastreável
+// em logs.php.
+function log_message($level, $message) {
+    $conn_logs = get_auth_conn();
+    $stmt = $conn_logs->prepare("INSERT INTO logs (nivel, mensagem, data_hora) VALUES (?, ?, ?)");
+    $stmt->execute([strtoupper($level), $message, date('Y-m-d H:i:s')]);
+}
+
+// ===== PART NUMBERS COM ETIQUETA DUPLA =====
+// Peças cadastradas aqui têm duas etiquetas de produção físicas por item, e
+// por isso são bipadas duas vezes. A 2ª bipagem do mesmo part number, feita
+// pelo mesmo usuário logo em seguida, deve contar como uma única bipagem
+// para não inflar a lista de "bipagens livres" usada para montar lotes.
+
+function normalizar_codigo_etiqueta_dupla($codigo) {
+    return strtoupper(preg_replace('/[^A-Z0-9]/i', '', (string)$codigo));
+}
+
+// Retorna a lista completa de part numbers cadastrados como etiqueta dupla.
+function listar_partnumbers_etiqueta_dupla() {
+    $conn = get_auth_conn();
+    return $conn->query("SELECT * FROM partnumbers_etiqueta_dupla ORDER BY part_number ASC")->fetchAll(PDO::FETCH_ASSOC);
+}
+
+// Indica se um part number está cadastrado como etiqueta dupla.
+function partnumber_tem_etiqueta_dupla($part_number) {
+    static $cache = null;
+    if ($cache === null) {
+        $conn = get_auth_conn();
+        $cache = array_fill_keys(
+            $conn->query("SELECT part_number FROM partnumbers_etiqueta_dupla")->fetchAll(PDO::FETCH_COLUMN),
+            true
+        );
+    }
+    return isset($cache[normalizar_codigo_etiqueta_dupla($part_number)]);
+}
+
+// Cadastra um part number como etiqueta dupla. Retorna true em caso de
+// sucesso, ou uma string com o erro.
+function adicionar_partnumber_etiqueta_dupla($part_number, $usuario) {
+    $normalizado = normalizar_codigo_etiqueta_dupla($part_number);
+    if ($normalizado === '') {
+        return "Informe um part number válido.";
+    }
+
+    $conn = get_auth_conn();
+    $stmt = $conn->prepare("SELECT COUNT(*) FROM partnumbers_etiqueta_dupla WHERE part_number = ?");
+    $stmt->execute([$normalizado]);
+    if ($stmt->fetchColumn() > 0) {
+        return "Este part number já está cadastrado.";
+    }
+
+    $stmt = $conn->prepare("INSERT INTO partnumbers_etiqueta_dupla (part_number, criado_em, usuario) VALUES (?, ?, ?)");
+    $stmt->execute([$normalizado, date('Y-m-d H:i:s'), $usuario]);
+
+    log_message('info', "Usuário '$usuario' cadastrou o part number '$normalizado' como etiqueta dupla (2 etiquetas contam como 1 bipagem)");
+
+    return true;
+}
+
+// Remove um part number da lista de etiqueta dupla. Retorna true em caso de
+// sucesso, ou uma string com o erro.
+function remover_partnumber_etiqueta_dupla($id, $usuario) {
+    $id = (int)$id;
+    $conn = get_auth_conn();
+
+    $stmt = $conn->prepare("SELECT * FROM partnumbers_etiqueta_dupla WHERE id = ?");
+    $stmt->execute([$id]);
+    $registro = $stmt->fetch(PDO::FETCH_ASSOC);
+    if ($registro === false) {
+        return "Registro não encontrado.";
+    }
+
+    $conn->prepare("DELETE FROM partnumbers_etiqueta_dupla WHERE id = ?")->execute([$id]);
+
+    log_message('info', "Usuário '$usuario' removeu o part number '{$registro['part_number']}' da lista de etiqueta dupla");
+
+    return true;
+}
+
+// Procura uma bipagem LIBERADA, ainda livre (sem lote), do mesmo part number
+// e do mesmo usuário, que ainda não recebeu sua 2ª etiqueta (etiquetas_lidas
+// < 2) - usada para mesclar a leitura da 2ª etiqueta de uma peça de etiqueta
+// dupla em vez de criar uma bipagem extra. Sem limite de tempo: não importa
+// quanto tempo passou entre a 1ª e a 2ª etiqueta, contanto que a bipagem
+// ainda esteja livre (sem lote) e com menos de 2 etiquetas - continua sendo
+// tratada como a mesma peça. Uma peça só agrupa até duas etiquetas: a
+// proteção contra uma 3ª leitura é feita por CÓDIGO (não por contagem do
+// part number inteiro) em Expedicao.php::ler_etiqueta_producao, para não
+// bloquear peças diferentes que compartilham o mesmo part number. Retorna o
+// registro (array) ou null.
+function buscar_bipagem_livre_recente($part_number, $usuario) {
+    $conn = get_auth_conn();
+    // Com a bipagem guiada por lote (ver Expedicao.php), a 1ª leitura de uma
+    // peça de etiqueta dupla pode já nascer vinculada a um lote na MESMA
+    // requisição - então uma bipagem vinculada também pode ser a 1ª leitura
+    // ainda "em andamento" da mesma peça física, e não só uma livre. Mas
+    // aceitar qualquer bipagem vinculada sem limite de tempo reabriria um
+    // risco pior: mesclar com uma peça antiga e SEM relação nenhuma, já
+    // vinculada a um lote fazia tempo (mesmo problema de fundo que o
+    // comentário em ETIQUETAS_TESTE_544015RA0A.txt já documenta pro
+    // agrupamento por Part Number + usuário, sem o código da etiqueta).
+    // Por isso: sem lote (lote_nome IS NULL), aceita sem limite de tempo -
+    // comportamento original, inalterado. COM lote, só aceita se foi bipada
+    // há poucos minutos - suficiente pra cobrir o intervalo real entre a 1ª
+    // e a 2ª leitura da mesma peça, sem alcançar bipagens antigas.
+    $stmt = $conn->prepare("
+        SELECT * FROM validacoes
+        WHERE part_number1 = ? AND usuario = ? AND resultado = 'LIBERADO'
+          AND etiquetas_lidas < 2
+        ORDER BY id DESC LIMIT 5
+    ");
+    $stmt->execute([$part_number, $usuario]);
+    foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $registro) {
+        if ($registro['lote_nome'] === null) {
+            return $registro;
+        }
+        $momento = strtotime($registro['data'] . ' ' . $registro['hora']);
+        if ($momento !== false && (time() - $momento) <= 180) {
+            return $registro;
+        }
+    }
+    return null;
+}
+
+function usuario_logado() {
+    return $_SESSION['usuario'] ?? null;
+}
+
+function usuario_tipo() {
+    return $_SESSION['tipo'] ?? null;
+}
+
+function usuario_e_admin() {
+    return usuario_tipo() === 'admin';
+}
+
+// Líder ou admin: quem pode ver as telas além da bipagem (lotes, dashboard,
+// leituras, logs). Usuário comum não passa por aqui.
+function usuario_e_lider_ou_admin() {
+    return in_array(usuario_tipo(), ['lider', 'admin'], true);
+}
+
+function exigir_login() {
+    if (!usuario_logado()) {
+        header('Location: login.php');
+        exit;
+    }
+}
+
+function exigir_admin() {
+    exigir_login();
+    if (!usuario_e_admin()) {
+        header('Location: Expedicao.php');
+        exit;
+    }
+}
+
+function exigir_lider() {
+    exigir_login();
+    if (!usuario_e_lider_ou_admin()) {
+        header('Location: Expedicao.php');
+        exit;
+    }
+}
+
+// Retorna o usuário (array) em caso de sucesso, ou false se credenciais inválidas
+function autenticar($usuario, $senha) {
+    $conn = get_auth_conn();
+    $stmt = $conn->prepare("SELECT * FROM usuarios WHERE usuario = ?");
+    $stmt->execute([$usuario]);
+    $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+    if ($row && password_verify($senha, $row['senha_hash'])) {
+        return $row;
+    }
+    return false;
+}
+
+// Cria um novo usuário. Retorna true em caso de sucesso, ou uma string com o erro.
+function criar_usuario($usuario, $senha, $tipo = 'comum') {
+    $usuario = trim($usuario);
+
+    if ($usuario === '' || $senha === '') {
+        return "Usuário e senha são obrigatórios.";
+    }
+    if (strlen($senha) < 6) {
+        return "A senha deve ter no mínimo 6 caracteres.";
+    }
+    if (!in_array($tipo, ['comum', 'lider', 'admin'], true)) {
+        return "Perfil inválido.";
+    }
+
+    $conn = get_auth_conn();
+    $stmt = $conn->prepare("SELECT COUNT(*) FROM usuarios WHERE usuario = ?");
+    $stmt->execute([$usuario]);
+    if ($stmt->fetchColumn() > 0) {
+        return "Já existe um usuário com esse nome.";
+    }
+
+    $stmt = $conn->prepare("INSERT INTO usuarios (usuario, senha_hash, is_admin, tipo, criado_em) VALUES (?, ?, ?, ?, ?)");
+    $stmt->execute([$usuario, password_hash($senha, PASSWORD_DEFAULT), $tipo === 'admin' ? 1 : 0, $tipo, date('Y-m-d H:i:s')]);
+
+    return true;
+}
+
+// Altera o perfil (comum/lider/admin) de um usuário pelo id. Retorna true em
+// caso de sucesso, ou uma string com o erro.
+function alterar_tipo_usuario($id, $tipo) {
+    if (!in_array($tipo, ['comum', 'lider', 'admin'], true)) {
+        return "Perfil inválido.";
+    }
+
+    $conn = get_auth_conn();
+    $stmt = $conn->prepare("SELECT COUNT(*) FROM usuarios WHERE id = ?");
+    $stmt->execute([$id]);
+    if ($stmt->fetchColumn() == 0) {
+        return "Usuário não encontrado.";
+    }
+
+    $stmt = $conn->prepare("UPDATE usuarios SET tipo = ?, is_admin = ? WHERE id = ?");
+    $stmt->execute([$tipo, $tipo === 'admin' ? 1 : 0, $id]);
+
+    return true;
+}
+
+// Altera a senha de um usuário pelo id. Retorna true em caso de sucesso, ou uma string com o erro.
+function alterar_senha($id, $nova_senha) {
+    if (strlen($nova_senha) < 6) {
+        return "A senha deve ter no mínimo 6 caracteres.";
+    }
+
+    $conn = get_auth_conn();
+    $stmt = $conn->prepare("SELECT COUNT(*) FROM usuarios WHERE id = ?");
+    $stmt->execute([$id]);
+    if ($stmt->fetchColumn() == 0) {
+        return "Usuário não encontrado.";
+    }
+
+    $stmt = $conn->prepare("UPDATE usuarios SET senha_hash = ? WHERE id = ?");
+    $stmt->execute([password_hash($nova_senha, PASSWORD_DEFAULT), $id]);
+
+    return true;
+}
+
+// Cria um lote com as bipagens (validações) informadas por id.
+// Nome único no formato ddmmyy-hhmm; se já existir nesse minuto, recebe um sufixo -2, -3...
+// Retorna ['nome' => ..., 'criado_em' => ...] em caso de sucesso, ou uma string com o erro.
+function criar_lote(array $ids, $usuario) {
+    $ids = array_values(array_unique(array_map('intval', $ids)));
+    $ids = array_filter($ids, function ($id) { return $id > 0; });
+
+    if (empty($ids)) {
+        return "Nenhuma bipagem selecionada.";
+    }
+
+    $conn = get_auth_conn();
+    $nome = gerar_nome_unico_lote($conn);
+    $criado_em = date('Y-m-d H:i:s');
+
+    $conn->beginTransaction();
+    try {
+        $stmt = $conn->prepare("INSERT INTO lotes (nome, criado_em, usuario, status) VALUES (?, ?, ?, 'criado')");
+        $stmt->execute([$nome, $criado_em, $usuario]);
+        $lote_id = (int)$conn->lastInsertId();
+
+        // Só bipagens LIBERADAS e elegíveis podem entrar em um lote, mesmo que
+        // o id de uma rejeitada ou de um dado histórico não elegível (ver
+        // 'elegivel_lote' em Expedicao.php) seja enviado manualmente na requisição.
+        $placeholders = implode(',', array_fill(0, count($ids), '?'));
+        $stmt = $conn->prepare("UPDATE validacoes SET lote_nome = ? WHERE id IN ($placeholders) AND lote_nome IS NULL AND resultado = 'LIBERADO' AND elegivel_lote = 1");
+        $stmt->execute(array_merge([$nome], $ids));
+
+        registrar_movimentacao_lote($lote_id, 'criado', $usuario, $conn);
+
+        $conn->commit();
+    } catch (PDOException $e) {
+        $conn->rollBack();
+        return "Erro ao criar o lote. Tente novamente.";
+    }
+
+    return ['id' => $lote_id, 'nome' => $nome, 'criado_em' => $criado_em];
+}
+
+// Gera um nome de lote único no formato ddmmyy-hhmm; se já existir nesse
+// minuto, recebe um sufixo -2, -3... Compartilhado por criar_lote() e
+// criar_lote_a_partir_de_itens_esperados().
+function gerar_nome_unico_lote($conn) {
+    $base = date('dmy') . '-' . date('Hi');
+    $nome = $base;
+    $stmt_existe = $conn->prepare("SELECT COUNT(*) FROM lotes WHERE nome = ?");
+    $sufixo = 2;
+    while (true) {
+        $stmt_existe->execute([$nome]);
+        if ($stmt_existe->fetchColumn() == 0) {
+            break;
+        }
+        $nome = $base . '-' . $sufixo;
+        $sufixo++;
+    }
+    return $nome;
+}
+
+// Cria um lote "esperado" a partir de itens de um pedido EDI (ver
+// upload_edi.php), antes de qualquer bipagem existir. Diferente de
+// criar_lote(), não mexe em `validacoes` - o lote nasce sem nenhuma bipagem
+// vinculada; elas são associadas depois via adicionar_bipagens_lote() (tela
+// lote_bipagens.php), conforme forem sendo feitas em Expedicao.php.
+//
+// $itens: lista de ['part_number', 'quantidade', 'numero_caixas', 'ran_no',
+// 'delivery_note_no']. Linhas sem part_number ou com quantidade <= 0 são
+// ignoradas. Se todo item tiver o mesmo 'delivery_note_no', ele é pré-gravado
+// como numero_nota do lote (reaproveitado por confirmar_lote.php), com a
+// mesma checagem de duplicidade usada em confirmar_dados_lote().
+// Retorna ['id' => ..., 'nome' => ..., 'criado_em' => ...] em caso de
+// sucesso, ou uma string com o erro.
+// Título de exibição do lote: usa 'titulo' quando preenchido (ver importação
+// de NF-e), senão cai no código único 'nome'.
+function titulo_lote($lote) {
+    $titulo = trim((string)($lote['titulo'] ?? ''));
+    return $titulo !== '' ? $titulo : (string)($lote['nome'] ?? '');
+}
+
+function criar_lote_a_partir_de_itens_esperados(array $itens, $usuario, $titulo = null) {
+    $itens_validos = [];
+    foreach ($itens as $item) {
+        $part_number = trim((string)($item['part_number'] ?? ''));
+        $quantidade = (int)($item['quantidade'] ?? 0);
+        if ($part_number === '' || $quantidade <= 0) {
+            continue;
+        }
+        $itens_validos[] = [
+            'part_number' => $part_number,
+            'quantidade' => $quantidade,
+            'numero_caixas' => trim((string)($item['numero_caixas'] ?? '')),
+            'ran_no' => trim((string)($item['ran_no'] ?? '')),
+            'delivery_note_no' => trim((string)($item['delivery_note_no'] ?? '')),
+        ];
+    }
+
+    if (empty($itens_validos)) {
+        return "Nenhum item válido para criar o lote (verifique part number e quantidade).";
+    }
+
+    // Um mesmo part number pode aparecer em mais de uma linha do pedido/nota
+    // (ex.: duas linhas de 32 peças cada do mesmo código, cada uma com seu
+    // próprio RAN/item do pedido) - NÃO funde essas linhas: cada uma vira sua
+    // própria linha em lote_itens_esperados, preservando a rastreabilidade
+    // original. O total de bipagem exigido pra aquele part number continua
+    // sendo a soma de todas as linhas - ver a distribuição por linha em
+    // progresso_itens_esperados_lote().
+    $conn = get_auth_conn();
+
+    // Se todos os itens selecionados compartilham o mesmo número de nota
+    // (o caso comum, já que o agrupamento em upload_edi.php é por
+    // Delivery Note No), pré-grava como numero_nota do lote.
+    $notas_distintas = array_unique(array_column($itens_validos, 'delivery_note_no'));
+    $numero_nota = (count($notas_distintas) === 1 && $notas_distintas[0] !== '') ? $notas_distintas[0] : null;
+
+    if ($numero_nota !== null) {
+        $stmt_dup = $conn->prepare("SELECT nome FROM lotes WHERE numero_nota = ?");
+        $stmt_dup->execute([$numero_nota]);
+        $lote_duplicado = $stmt_dup->fetchColumn();
+        if ($lote_duplicado !== false) {
+            return "O número da nota \"$numero_nota\" já está em uso pelo lote $lote_duplicado.";
+        }
+    }
+
+    $nome = gerar_nome_unico_lote($conn);
+    $criado_em = date('Y-m-d H:i:s');
+
+    $conn->beginTransaction();
+    try {
+        $titulo_limpo = ($titulo !== null && trim((string)$titulo) !== '') ? trim((string)$titulo) : null;
+        $stmt = $conn->prepare("INSERT INTO lotes (nome, criado_em, usuario, status, origem, numero_nota, titulo) VALUES (?, ?, ?, 'criado', 'edi', ?, ?)");
+        $stmt->execute([$nome, $criado_em, $usuario, $numero_nota, $titulo_limpo]);
+        $lote_id = (int)$conn->lastInsertId();
+
+        $stmt_item = $conn->prepare("
+            INSERT INTO lote_itens_esperados (lote_id, part_number, quantidade_esperada, numero_caixas, ran_no, delivery_note_no, criado_em)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+        ");
+        foreach ($itens_validos as $item) {
+            $stmt_item->execute([
+                $lote_id, $item['part_number'], $item['quantidade'],
+                $item['numero_caixas'], $item['ran_no'], $item['delivery_note_no'], $criado_em,
+            ]);
+        }
+
+        registrar_movimentacao_lote($lote_id, 'criado', $usuario, $conn);
+
+        $conn->commit();
+    } catch (PDOException $e) {
+        $conn->rollBack();
+        return "Erro ao criar o lote. Tente novamente.";
+    }
+
+    log_message('info', "Usuário '$usuario' criou o lote '$nome' a partir de pedido EDI (" . count($itens_validos) . " part number(s))");
+
+    return ['id' => $lote_id, 'nome' => $nome, 'criado_em' => $criado_em];
+}
+
+// Normaliza um código de part number para comparação (remove tudo que não é
+// letra/número, uppercase) - mesma regra usada em normalizar_codigo_etiqueta_dupla().
+function normalizar_part_number_comparacao($codigo) {
+    return strtoupper(preg_replace('/[^A-Z0-9]/i', '', (string)$codigo));
+}
+
+// Compara os itens esperados de um lote (de um pedido EDI/NF-e, ver
+// criar_lote_a_partir_de_itens_esperados()) com o que já foi efetivamente
+// bipado e vinculado a esse lote (validacoes.lote_nome), casando part numbers
+// via normalização e, se necessário, o mapa de equivalência Renault<->Yorozu
+// (carregar_mapa_equivalencia(), em codigos_equivalencia.php) - o código do
+// pedido/nota e o código lido na bipagem podem estar em padrões diferentes.
+//
+// Uma bipagem não carrega referência de qual linha do pedido ela atende -
+// só sabemos o part number. Por isso, quando o mesmo part number tem mais de
+// uma linha esperada (ver comentário em criar_lote_a_partir_de_itens_esperados()
+// sobre não fundir essas linhas), o total bipado daquele part number é
+// distribuído entre as linhas na ordem em que foram cadastradas (a mesma
+// ordem em que apareciam no arquivo importado): a 1ª linha só é considerada
+// completa depois de preencher sua quantidade, e o que sobrar "transborda"
+// pra próxima linha do mesmo part number. Matematicamente o total exigido é
+// o mesmo de somar tudo numa linha só - a diferença é só na exibição, que
+// preserva as linhas originais do pedido em vez de uma única linha agregada.
+//
+// Retorna uma lista de itens com 'part_number', 'esperado', 'bipado',
+// 'completo'. Lote sem itens esperados (fluxo manual) retorna [].
+function progresso_itens_esperados_lote($lote_id) {
+    $conn = get_auth_conn();
+
+    $stmt = $conn->prepare("SELECT * FROM lote_itens_esperados WHERE lote_id = ? ORDER BY part_number ASC, id ASC");
+    $stmt->execute([$lote_id]);
+    $itens_esperados = $stmt->fetchAll(PDO::FETCH_ASSOC);
+    if (empty($itens_esperados)) {
+        return [];
+    }
+
+    $lote = buscar_lote($lote_id);
+    if ($lote === null) {
+        return [];
+    }
+
+    $stmt_bipadas = $conn->prepare("SELECT part_number1 FROM validacoes WHERE lote_nome = ? AND resultado = 'LIBERADO'");
+    $stmt_bipadas->execute([$lote['nome']]);
+    $codigos_bipados = $stmt_bipadas->fetchAll(PDO::FETCH_COLUMN);
+
+    $saldo_bipado = [];
+    foreach ($codigos_bipados as $codigo) {
+        $normalizado = normalizar_part_number_comparacao($codigo);
+        $saldo_bipado[$normalizado] = ($saldo_bipado[$normalizado] ?? 0) + 1;
+    }
+
+    $mapa_equivalencia = carregar_mapa_equivalencia();
+
+    $progresso = [];
+    foreach ($itens_esperados as $item) {
+        $normalizado = normalizar_part_number_comparacao($item['part_number']);
+        $equivalente = $mapa_equivalencia[$normalizado] ?? null;
+
+        // Usa o saldo do próprio código; se não tiver nenhuma bipagem com
+        // esse código mas houver saldo no código equivalente (Renault<->Yorozu),
+        // consome dali.
+        $chave_saldo = $normalizado;
+        if (($saldo_bipado[$chave_saldo] ?? 0) === 0 && $equivalente !== null && ($saldo_bipado[$equivalente] ?? 0) > 0) {
+            $chave_saldo = $equivalente;
+        }
+
+        $esperado = (int)$item['quantidade_esperada'];
+        $disponivel = $saldo_bipado[$chave_saldo] ?? 0;
+        $usado = min($disponivel, $esperado);
+        $saldo_bipado[$chave_saldo] = $disponivel - $usado;
+
+        $progresso[] = [
+            'part_number' => $item['part_number'],
+            'esperado' => $esperado,
+            'bipado' => $usado,
+            'completo' => $usado >= $esperado,
+        ];
+    }
+
+    return $progresso;
+}
+
+// Indica se um lote está pronto para avançar para a confirmação dos dados de
+// expedição: lotes sem itens esperados (fluxo manual) sempre estão prontos;
+// lotes vindos de EDI só quando toda linha de lote_itens_esperados tiver
+// bipagem suficiente (ver progresso_itens_esperados_lote()).
+function lote_esperado_completo($lote_id) {
+    $progresso = progresso_itens_esperados_lote($lote_id);
+    foreach ($progresso as $item) {
+        if (!$item['completo']) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Adiciona bipagens (validações LIBERADAS e ainda sem lote) a um lote já
+// existente, desde que o lote não esteja assinado (finalizado/travado).
+// Retorna true em caso de sucesso, ou uma string com o erro.
+function adicionar_bipagens_lote($lote_id, array $ids, $usuario) {
+    $ids = array_values(array_unique(array_map('intval', $ids)));
+    $ids = array_filter($ids, function ($id) { return $id > 0; });
+
+    if (empty($ids)) {
+        return "Nenhuma bipagem selecionada.";
+    }
+
+    $lote = buscar_lote($lote_id);
+    if ($lote === null) {
+        return "Lote não encontrado.";
+    }
+    if ($lote['status'] === 'assinado') {
+        return "Este lote já foi assinado e não pode mais ser alterado.";
+    }
+
+    $conn = get_auth_conn();
+    $ids = array_values($ids);
+
+    // Se o lote veio de XML/EDI (tem itens esperados cadastrados), não deixa
+    // vincular bipagem de part number que não faz parte do que foi cadastrado -
+    // casando por normalização e pelo mapa de equivalência Renault<->Yorozu.
+    $stmt_esp = $conn->prepare("SELECT part_number FROM lote_itens_esperados WHERE lote_id = ?");
+    $stmt_esp->execute([$lote_id]);
+    $pns_esperados = $stmt_esp->fetchAll(PDO::FETCH_COLUMN);
+
+    if (!empty($pns_esperados)) {
+        $mapa_equivalencia = carregar_mapa_equivalencia();
+        $esperados_norm = [];
+        foreach ($pns_esperados as $pn_esp) {
+            $n = normalizar_part_number_comparacao($pn_esp);
+            $esperados_norm[$n] = true;
+            if (isset($mapa_equivalencia[$n])) {
+                $esperados_norm[$mapa_equivalencia[$n]] = true;
+            }
+        }
+
+        $ph_sel = implode(',', array_fill(0, count($ids), '?'));
+        $stmt_sel = $conn->prepare("SELECT part_number1, part_number2 FROM validacoes WHERE id IN ($ph_sel)");
+        $stmt_sel->execute($ids);
+        $fora = [];
+        foreach ($stmt_sel->fetchAll(PDO::FETCH_ASSOC) as $b) {
+            $n1 = normalizar_part_number_comparacao($b['part_number1']);
+            $n2 = normalizar_part_number_comparacao($b['part_number2']);
+            if (!isset($esperados_norm[$n1]) && !isset($esperados_norm[$n2])) {
+                $fora[] = $b['part_number1'];
+            }
+        }
+        if (!empty($fora)) {
+            return "Estas bipagens não fazem parte dos itens cadastrados neste lote (NF-e/XML): " . implode(', ', array_unique($fora)) . ".";
+        }
+    }
+
+    $placeholders = implode(',', array_fill(0, count($ids), '?'));
+    $stmt = $conn->prepare("UPDATE validacoes SET lote_nome = ? WHERE id IN ($placeholders) AND lote_nome IS NULL AND resultado = 'LIBERADO' AND elegivel_lote = 1");
+    $stmt->execute(array_merge([$lote['nome']], $ids));
+
+    $qtd = $stmt->rowCount();
+    if ($qtd === 0) {
+        return "Nenhuma das bipagens selecionadas estava disponível (pode já ter sido movida por outro usuário).";
+    }
+
+    registrar_movimentacao_lote($lote_id, 'bipagem_adicionada', $usuario);
+    log_message('info', "Usuário '$usuario' adicionou $qtd bipagem(ns) (ids: " . implode(',', $ids) . ") ao lote '{$lote['nome']}'");
+
+    return true;
+}
+
+// Remove uma bipagem de um lote já existente (ela volta a ficar livre para
+// entrar em outro lote), desde que o lote não esteja assinado.
+// Retorna true em caso de sucesso, ou uma string com o erro.
+function remover_bipagem_lote($lote_id, $validacao_id, $usuario) {
+    $validacao_id = (int)$validacao_id;
+    if ($validacao_id <= 0) {
+        return "Bipagem inválida.";
+    }
+
+    $lote = buscar_lote($lote_id);
+    if ($lote === null) {
+        return "Lote não encontrado.";
+    }
+    if ($lote['status'] === 'assinado') {
+        return "Este lote já foi assinado e não pode mais ser alterado.";
+    }
+
+    $conn = get_auth_conn();
+
+    $stmt = $conn->prepare("SELECT * FROM validacoes WHERE id = ? AND lote_nome = ?");
+    $stmt->execute([$validacao_id, $lote['nome']]);
+    $bipagem = $stmt->fetch(PDO::FETCH_ASSOC);
+    if ($bipagem === false) {
+        return "Esta bipagem não pertence a este lote.";
+    }
+
+    $stmt = $conn->prepare("UPDATE validacoes SET lote_nome = NULL WHERE id = ?");
+    $stmt->execute([$validacao_id]);
+
+    registrar_movimentacao_lote($lote_id, 'bipagem_removida', $usuario);
+    log_message('info', "Usuário '$usuario' removeu a bipagem #$validacao_id ({$bipagem['part_number1']} / {$bipagem['part_number2']}) do lote '{$lote['nome']}'");
+
+    return true;
+}
+
+// Liga/desliga leituras para a criação de lote (elegivel_lote). Desabilitadas
+// continuam no histórico de Leituras, mas somem das telas de criar/editar lote
+// e da pool - e, para quem não é admin, somem também da própria tela de
+// Leituras. Ação só de admin, feita em massa em leituras.php; reversível
+// (o admin pode reabilitar as mesmas leituras).
+function definir_elegibilidade_leituras($ids, $elegivel, $usuario) {
+    if (!usuario_e_admin()) {
+        return "Apenas administradores podem alterar leituras.";
+    }
+
+    $ids = array_values(array_unique(array_filter(array_map('intval', (array)$ids), function ($id) {
+        return $id > 0;
+    })));
+    if (empty($ids)) {
+        return "Nenhuma leitura selecionada.";
+    }
+
+    // 0/1 vindos de ternário - seguros para interpolar direto (evita depender
+    // da ordem dos placeholders em relação ao IN).
+    $novo = $elegivel ? 1 : 0;
+    $anterior = $elegivel ? 0 : 1;
+
+    $conn = get_auth_conn();
+    $placeholders = implode(',', array_fill(0, count($ids), '?'));
+    // Só mexe nas que realmente mudam de estado e que ainda não estão num lote.
+    $stmt = $conn->prepare("UPDATE validacoes SET elegivel_lote = $novo WHERE id IN ($placeholders) AND elegivel_lote = $anterior AND lote_nome IS NULL");
+    $stmt->execute($ids);
+    $qtd = $stmt->rowCount();
+
+    if ($qtd > 0) {
+        $verbo = $elegivel ? 'reabilitou' : 'desabilitou';
+        log_message('info', "Admin '$usuario' $verbo $qtd leitura(s) para criação de lote (ids: " . implode(',', $ids) . ")");
+    }
+
+    return $qtd;
+}
+
+// Registra uma movimentação (mudança de status) de um lote, para o log de
+// rastreabilidade. Aceita uma conexão opcional para poder ser chamada de
+// dentro de uma transação já aberta por outra função.
+function registrar_movimentacao_lote($lote_id, $acao, $usuario, $conn = null) {
+    $conn = $conn ?? get_auth_conn();
+    $stmt = $conn->prepare("INSERT INTO lote_movimentacoes (lote_id, acao, usuario, data_hora) VALUES (?, ?, ?, ?)");
+    $stmt->execute([$lote_id, $acao, $usuario, date('Y-m-d H:i:s')]);
+}
+
+// Confirma (ou edita, se já confirmados antes) os dados de expedição de um
+// lote (placa, motorista, data, nota, volume). Qualquer usuário logado pode
+// fazer isso, não precisa ser quem criou o lote. Aceita tanto lotes ainda
+// 'criado' (1ª confirmação) quanto 'aguardando_assinatura' (edição antes da
+// assinatura do motorista) - uma vez 'assinado', o lote está travado e nem
+// chega a esta função (ver confirmar_lote.php). Retorna true em caso de
+// sucesso, ou uma string com o erro.
+function confirmar_dados_lote($lote_id, $usuario, $placa, $motorista, $data_expedicao, $numero_nota, $volume) {
+    // Lote vindo de pedido EDI (ver criar_lote_a_partir_de_itens_esperados()):
+    // só libera a confirmação depois que a bipagem cobrir a quantidade pedida
+    // de cada part number - checagem no servidor, além da tela em
+    // confirmar_lote.php, contra reenvio manual do formulário.
+    if (!lote_esperado_completo($lote_id)) {
+        return "Este lote ainda tem itens do pedido sem bipagem suficiente. Complete a bipagem antes de confirmar os dados de expedição.";
+    }
+
+    $placa = trim($placa);
+    $motorista = trim($motorista);
+    $data_expedicao = trim($data_expedicao);
+    $numero_nota = trim($numero_nota);
+    $volume = trim($volume);
+
+    if ($placa === '' || $motorista === '' || $data_expedicao === '' || $numero_nota === '' || $volume === '') {
+        return "Preencha placa, motorista, data de expedição, número da nota e volume carregado.";
+    }
+
+    $conn = get_auth_conn();
+
+    // Mesma nota não pode estar em dois lotes diferentes ao mesmo tempo -
+    // evita confusão na hora de localizar/exportar o lote pela nota.
+    $stmt_dup = $conn->prepare("SELECT nome FROM lotes WHERE numero_nota = ? AND id != ?");
+    $stmt_dup->execute([$numero_nota, $lote_id]);
+    $lote_duplicado = $stmt_dup->fetchColumn();
+    if ($lote_duplicado !== false) {
+        return "O número da nota \"$numero_nota\" já está em uso pelo lote $lote_duplicado.";
+    }
+
+    $confirmado_em = date('Y-m-d H:i:s');
+
+    $stmt = $conn->prepare("
+        UPDATE lotes
+        SET status = 'aguardando_assinatura', placa = ?, motorista = ?, data_expedicao = ?, numero_nota = ?, volume = ?,
+            confirmado_por = ?, confirmado_em = ?
+        WHERE id = ? AND status IN ('criado', 'aguardando_assinatura')
+    ");
+    $stmt->execute([$placa, $motorista, $data_expedicao, $numero_nota, $volume, $usuario, $confirmado_em, $lote_id]);
+
+    if ($stmt->rowCount() === 0) {
+        return "Este lote não está mais aguardando confirmação (pode já ter sido assinado ou processado por outro usuário).";
+    }
+
+    registrar_movimentacao_lote($lote_id, 'confirmado', $usuario);
+
+    return true;
+}
+
+// Registra a assinatura do motorista, finalizando e travando o lote.
+// Retorna true em caso de sucesso, ou uma string com o erro.
+function assinar_lote($lote_id, $usuario, $nome_assinatura, $imagem_base64) {
+    $nome_assinatura = trim($nome_assinatura);
+
+    if ($nome_assinatura === '') {
+        return "Informe o nome do motorista.";
+    }
+    if (trim((string)$imagem_base64) === '') {
+        return "Assinatura não capturada. Desenhe a assinatura antes de confirmar.";
+    }
+
+    $conn = get_auth_conn();
+    $assinado_em = date('Y-m-d H:i:s');
+
+    $stmt = $conn->prepare("
+        UPDATE lotes
+        SET status = 'assinado', assinatura_nome = ?, assinatura_imagem = ?, assinado_por = ?, assinado_em = ?
+        WHERE id = ? AND status = 'aguardando_assinatura'
+    ");
+    $stmt->execute([$nome_assinatura, $imagem_base64, $usuario, $assinado_em, $lote_id]);
+
+    if ($stmt->rowCount() === 0) {
+        return "Este lote não está mais aguardando assinatura (pode já ter sido assinado por outro usuário, ou ainda não foi confirmado).";
+    }
+
+    registrar_movimentacao_lote($lote_id, 'assinado', $usuario);
+
+    return true;
+}
+
+// Exclui um lote ainda não assinado (não concluído). As bipagens que
+// pertenciam a ele voltam a ficar livres (lote_nome = NULL), disponíveis
+// para entrar em outro lote - a exclusão remove só o agrupamento, não as
+// bipagens em si. Permissão: o líder que criou o lote pode excluí-lo; o
+// admin pode excluir qualquer lote (mesmo de outro usuário) - ver
+// dashboard.php, que decide se mostra o botão. Aqui a checagem é reforçada
+// no banco (defesa contra id/ação manipulados manualmente na requisição).
+// Retorna true em caso de sucesso, ou uma string com o erro.
+function excluir_lote($lote_id, $usuario, $eh_admin) {
+    $lote = buscar_lote($lote_id);
+    if ($lote === null) {
+        return "Lote não encontrado.";
+    }
+    if ($lote['status'] === 'assinado') {
+        return "Este lote já foi assinado (concluído) e não pode mais ser excluído.";
+    }
+    if (!$eh_admin && $lote['usuario'] !== $usuario) {
+        return "Você só pode excluir lotes criados por você.";
+    }
+
+    $conn = get_auth_conn();
+    $conn->beginTransaction();
+    try {
+        $conn->prepare("UPDATE validacoes SET lote_nome = NULL WHERE lote_nome = ?")->execute([$lote['nome']]);
+        $conn->prepare("DELETE FROM lote_movimentacoes WHERE lote_id = ?")->execute([$lote_id]);
+        $conn->prepare("DELETE FROM lotes WHERE id = ?")->execute([$lote_id]);
+        $conn->commit();
+    } catch (PDOException $e) {
+        $conn->rollBack();
+        return "Erro ao excluir o lote. Tente novamente.";
+    }
+
+    log_message('info', "Usuário '$usuario' excluiu o lote '{$lote['nome']}' (criado por '{$lote['usuario']}') - bipagens voltaram a ficar sem lote");
+
+    return true;
+}
+
+// Rótulo (texto + classe de badge) exibido para o status de um lote.
+// Compartilhado por dashboard.php e lote_bipagens.php.
+function rotulo_status_lote($status) {
+    switch ($status) {
+        case 'aguardando_assinatura': return ['Aguardando Assinatura', 'bg-primary'];
+        case 'assinado': return ['Assinado', 'bg-success'];
+        default: return ['Criado', 'bg-secondary'];
+    }
+}
+
+// Rótulo (texto + classe de badge) exibido para cada ação da linha do tempo
+// de movimentações de um lote (ver registrar_movimentacao_lote()).
+function rotulo_acao_movimentacao($acao) {
+    switch ($acao) {
+        case 'confirmado': return ['Dados de expedição confirmados', 'bg-primary'];
+        case 'assinado': return ['Assinado pelo motorista', 'bg-success'];
+        case 'bipagem_adicionada': return ['Bipagem(ns) adicionada(s)', 'bg-info'];
+        case 'bipagem_removida': return ['Bipagem removida', 'bg-warning text-dark'];
+        default: return ['Lote criado', 'bg-secondary'];
+    }
+}
+
+// Lotes que podem ser escolhidos como contexto na tela de bipagem
+// (Expedicao.php, bipagem guiada por lote): só faz sentido oferecer lotes
+// ainda 'criado' (não travados) e que tenham uma lista de itens esperados
+// (origem EDI/XML) - sem essa lista não há o que exibir como picking list
+// nem saldo pra decidir o vínculo automático (ver
+// saldo_disponivel_pn_no_lote()), então lotes manuais ficam de fora.
+function listar_lotes_elegiveis_bipagem() {
+    $conn = get_auth_conn();
+    return $conn->query("
+        SELECT l.* FROM lotes l
+        WHERE l.status = 'criado'
+          AND EXISTS (SELECT 1 FROM lote_itens_esperados WHERE lote_id = l.id)
+        ORDER BY l.criado_em DESC
+    ")->fetchAll(PDO::FETCH_ASSOC);
+}
+
+// Quanto ainda falta vincular de um Part Number específico dentro de um
+// lote - versão agregada (soma todas as linhas de lote_itens_esperados que
+// casam com esse PN, direto ou por equivalência Renault<->Yorozu) usada
+// pela bipagem guiada por lote (ver Expedicao.php) para decidir, no
+// momento do INSERT, se uma bipagem cabe no saldo do lote selecionado ou
+// se deve cair na pool. Diferente de progresso_itens_esperados_lote()
+// (que distribui o saldo linha a linha, preservando a ordem original só
+// para exibição), aqui só o total importa - por isso não reaproveita
+// aquela função, e sim uma soma direta mais simples e mais barata de
+// rodar a cada bipagem.
+//
+// Aceita uma conexão opcional (usada por Expedicao.php para rodar dentro
+// da MESMA transação/conexão do INSERT da bipagem - essencial para a
+// checagem ser atômica contra bipagens concorrentes, ver comentário em
+// Expedicao.php). Sem isso, cai na conexão padrão de auth.php.
+//
+// Retorna negativo se o Part Number não é esperado neste lote (nenhuma
+// linha bate - esperado_total fica 0, então qualquer vínculo já vinculado
+// force o resultado abaixo de zero) ou se já foi vinculada bipagem além do
+// esperado (uso esperado: quem chama decide desfazer o vínculo nesse caso).
+// IMPORTANTE: não retorna 0 antecipadamente quando esperado_total é 0 -
+// isso seria ambíguo com "esperado exatamente preenchido" (saldo 0, que
+// também deve contar como "não cabe mais nenhuma"), então os dois casos
+// (não esperado / já completo) precisam cair no mesmo resultado negativo
+// aqui, e é isso que a subtração faz sozinha ao contar a própria bipagem
+// recém-inserida em $vinculadas_total.
+function saldo_disponivel_pn_no_lote($lote_id, $part_number, $conn = null) {
+    $conn = $conn ?? get_auth_conn();
+
+    $normalizado = normalizar_part_number_comparacao($part_number);
+    $mapa_equivalencia = carregar_mapa_equivalencia();
+    $equivalente = $mapa_equivalencia[$normalizado] ?? null;
+
+    $stmt_esperados = $conn->prepare("SELECT part_number, quantidade_esperada FROM lote_itens_esperados WHERE lote_id = ?");
+    $stmt_esperados->execute([$lote_id]);
+    $esperado_total = 0;
+    foreach ($stmt_esperados->fetchAll(PDO::FETCH_ASSOC) as $item) {
+        $normalizado_item = normalizar_part_number_comparacao($item['part_number']);
+        if ($normalizado_item === $normalizado || $normalizado_item === $equivalente) {
+            $esperado_total += (int)$item['quantidade_esperada'];
+        }
+    }
+
+    $lote = buscar_lote($lote_id);
+    if ($lote === null) {
+        return -1;
+    }
+
+    $stmt_vinculadas = $conn->prepare("SELECT part_number1 FROM validacoes WHERE lote_nome = ? AND resultado = 'LIBERADO'");
+    $stmt_vinculadas->execute([$lote['nome']]);
+    $vinculadas_total = 0;
+    foreach ($stmt_vinculadas->fetchAll(PDO::FETCH_COLUMN) as $codigo) {
+        $normalizado_codigo = normalizar_part_number_comparacao($codigo);
+        if ($normalizado_codigo === $normalizado || $normalizado_codigo === $equivalente) {
+            $vinculadas_total++;
+        }
+    }
+
+    return $esperado_total - $vinculadas_total;
+}
+
+// Busca um lote pelo id. Retorna array associativo ou null se não existir.
+function buscar_lote($lote_id) {
+    $conn = get_auth_conn();
+    $stmt = $conn->prepare("SELECT * FROM lotes WHERE id = ?");
+    $stmt->execute([$lote_id]);
+    $lote = $stmt->fetch(PDO::FETCH_ASSOC);
+    return $lote !== false ? $lote : null;
+}

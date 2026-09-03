@@ -2,6 +2,7 @@
 require_once __DIR__ . '/auth.php';
 require_once __DIR__ . '/paginacao.php';
 require_once __DIR__ . '/parts_yorozu.php';
+require_once __DIR__ . '/codigos_equivalencia.php';
 exigir_lider();
 
 $conn = get_auth_conn();
@@ -77,6 +78,11 @@ $itens_lote = $stmt_itens->fetchAll(PDO::FETCH_ASSOC);
 // por que buscar todas de uma vez (sem LIMIT no SQL) é seguro aqui.
 $bipagens_livres_todas = $conn->query("SELECT * FROM validacoes WHERE lote_nome IS NULL AND resultado = 'LIBERADO' AND elegivel_lote = 1 ORDER BY id DESC")->fetchAll(PDO::FETCH_ASSOC);
 $total_livres = count($bipagens_livres_todas);
+
+// Mapa de equivalência Renault<->Yorozu (Colômbia). Usado só para EXIBIR o PN
+// Brasil equivalente nas linhas/grupos vindos do fluxo Colômbia - ver
+// pn_exibicao_lote() e lote_bipagens_badge_pn_producao() abaixo.
+$mapa_equivalencia = carregar_mapa_equivalencia();
 
 $grupos_livres = agrupar_por_part_number($bipagens_livres_todas);
 $total_grupos_livres = count($grupos_livres);
@@ -253,7 +259,7 @@ list($rotulo_status, $classe_status) = rotulo_status_lote($lote['status']);
                                         </div>
                                     </td>
                                     <td><?php echo (int)$item['id']; ?></td>
-                                    <td><span class="badge bg-dark"><?php echo htmlspecialchars($item['part_number1']); ?></span></td>
+                                    <td><?php echo lote_bipagens_badge_pn_producao($item['part_number1'], $item['part_number2'], $mapa_equivalencia); ?></td>
                                     <td><span class="badge bg-secondary"><?php echo htmlspecialchars($item['part_number2']); ?></span></td>
                                     <td><?php echo htmlspecialchars($item['data']); ?></td>
                                     <td><?php echo htmlspecialchars($item['hora']); ?></td>
@@ -270,7 +276,19 @@ list($rotulo_status, $classe_status) = rotulo_status_lote($lote['status']);
             <?php paginacao_html($pg['pagina_atual'], $pg['total_paginas'], $pg['tamanho_pagina'], $opcoes_tamanho_pagina); ?>
 
             <?php
-            function lote_bipagens_renderizar_linha($b) {
+            // Monta os badges do "Part Number Produção": normalmente só o badge
+            // escuro com o part_number1; quando a bipagem veio do fluxo Colômbia,
+            // exibe o PN Brasil equivalente + um selo "COLÔMBIA". Só exibição.
+            function lote_bipagens_badge_pn_producao($part_number1, $part_number2, $mapa_equivalencia, $classe = 'bg-dark') {
+                $info = pn_exibicao_lote($part_number1, $part_number2, $mapa_equivalencia);
+                $html = '<span class="badge ' . $classe . '">' . htmlspecialchars($info['part_number']) . '</span>';
+                if ($info['eh_colombia']) {
+                    $html .= ' <span class="badge bg-warning text-dark">🇨🇴 COLÔMBIA</span>';
+                }
+                return $html;
+            }
+
+            function lote_bipagens_renderizar_linha($b, $mapa_equivalencia) {
                 $identificacao_yorozu = identificar_part_number_yorozu($b['part_number1'], $b['part_number2']);
                 ?>
                 <tr class="linha-item">
@@ -278,7 +296,7 @@ list($rotulo_status, $classe_status) = rotulo_status_lote($lote['status']);
                         <input type="checkbox" class="form-check-input chk-adicionar" name="adicionar_ids[]" value="<?php echo (int)$b['id']; ?>">
                     </td>
                     <td><?php echo (int)$b['id']; ?></td>
-                    <td><span class="badge bg-dark"><?php echo htmlspecialchars($b['part_number1']); ?></span></td>
+                    <td><?php echo lote_bipagens_badge_pn_producao($b['part_number1'], $b['part_number2'], $mapa_equivalencia); ?></td>
                     <td><span class="badge bg-secondary"><?php echo htmlspecialchars($b['part_number2']); ?></span></td>
                     <td><?php echo htmlspecialchars($identificacao_yorozu['descricao'] ?? '-'); ?></td>
                     <td><?php echo htmlspecialchars($identificacao_yorozu['cliente'] ?? '-'); ?></td>
@@ -322,13 +340,14 @@ list($rotulo_status, $classe_status) = rotulo_status_lote($lote['status']);
                             <tbody>
                                 <?php foreach ($grupos_livres_pagina as $pn_grupo => $linhas_grupo): ?>
                                 <?php $slug_grupo = 'grupo-lb-' . md5($pn_grupo); ?>
+                                <?php $primeira_linha_grupo = reset($linhas_grupo); ?>
                                 <tr class="grupo-header">
                                     <td>
                                         <input type="checkbox" class="form-check-input chk-grupo" title="Selecionar todas as bipagens deste part number" data-grupo="<?php echo $slug_grupo; ?>">
                                     </td>
                                     <td colspan="8" role="button" data-bs-toggle="collapse" data-bs-target="#<?php echo $slug_grupo; ?>" aria-expanded="false" aria-controls="<?php echo $slug_grupo; ?>">
                                         <i class="fas fa-chevron-right grupo-toggle-icon"></i>
-                                        <span class="badge bg-dark fs-6"><?php echo htmlspecialchars($pn_grupo); ?></span>
+                                        <?php echo lote_bipagens_badge_pn_producao($pn_grupo, $primeira_linha_grupo['part_number2'] ?? '', $mapa_equivalencia, 'bg-dark fs-6'); ?>
                                         <span class="badge bg-secondary"><?php echo count($linhas_grupo); ?> bipagem(ns)</span>
                                     </td>
                                 </tr>
@@ -338,7 +357,7 @@ list($rotulo_status, $classe_status) = rotulo_status_lote($lote['status']);
                                             <table class="table table-striped table-sm mb-0 grupo-subtabela">
                                                 <tbody>
                                                     <?php foreach ($linhas_grupo as $b): ?>
-                                                    <?php lote_bipagens_renderizar_linha($b); ?>
+                                                    <?php lote_bipagens_renderizar_linha($b, $mapa_equivalencia); ?>
                                                     <?php endforeach; ?>
                                                 </tbody>
                                             </table>
