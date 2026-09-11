@@ -2,9 +2,105 @@
 require_once __DIR__ . '/auth.php';
 require_once __DIR__ . '/paginacao.php';
 require_once __DIR__ . '/xlsx_writer.php';
+require_once __DIR__ . '/parts_yorozu.php';
+require_once __DIR__ . '/codigos_equivalencia.php';
 exigir_lider();
 
 $conn = get_auth_conn();
+
+// ===== CLIENTE POR LOTE =====
+// Descobre o(s) cliente(s) de cada lote a partir dos part numbers das suas
+// bipagens (ver cliente_da_bipagem() em parts_yorozu.php). Feito em PHP
+// porque a identificação cruza planilha + mapa de equivalência + heurística,
+// o que não dá para fazer em SQL. Um lote pode ter mais de um cliente
+// ("misto") ou nenhum identificado.
+$clientes_por_lote = [];
+foreach ($conn->query("SELECT nome FROM lotes")->fetchAll(PDO::FETCH_COLUMN) as $nome_lote) {
+    $clientes_por_lote[$nome_lote] = [];
+}
+$stmt_cli = $conn->query("
+    SELECT lote_nome, part_number1, part_number2
+    FROM validacoes
+    WHERE lote_nome IS NOT NULL AND lote_nome <> ''
+    GROUP BY lote_nome, part_number1, part_number2
+");
+foreach ($stmt_cli->fetchAll(PDO::FETCH_ASSOC) as $r) {
+    $cli = cliente_da_bipagem($r['part_number1'], $r['part_number2']);
+    if ($cli === null) {
+        continue;
+    }
+    $clientes_por_lote[$r['lote_nome']][$cli] = true;
+}
+foreach ($clientes_por_lote as $nome_lote => $set) {
+    $lista = array_keys($set);
+    // ordena pelos clientes conhecidos primeiro, resto em ordem alfabética
+    usort($lista, function ($a, $b) {
+        $ia = array_search($a, CLIENTES_YOROZU_CONHECIDOS, true);
+        $ib = array_search($b, CLIENTES_YOROZU_CONHECIDOS, true);
+        $ia = $ia === false ? 99 : $ia;
+        $ib = $ib === false ? 99 : $ib;
+        return $ia === $ib ? strcmp($a, $b) : $ia - $ib;
+    });
+    $clientes_por_lote[$nome_lote] = $lista;
+}
+
+// Opções do filtro de cliente: união de todos os clientes achados.
+$clientes_disponiveis = [];
+foreach ($clientes_por_lote as $lista) {
+    foreach ($lista as $c) {
+        $clientes_disponiveis[$c] = true;
+    }
+}
+$clientes_disponiveis = array_keys($clientes_disponiveis);
+usort($clientes_disponiveis, function ($a, $b) {
+    $ia = array_search($a, CLIENTES_YOROZU_CONHECIDOS, true);
+    $ib = array_search($b, CLIENTES_YOROZU_CONHECIDOS, true);
+    $ia = $ia === false ? 99 : $ia;
+    $ib = $ib === false ? 99 : $ib;
+    return $ia === $ib ? strcmp($a, $b) : $ia - $ib;
+});
+
+// Valores especiais do filtro além dos nomes de cliente.
+const DASH_CLIENTE_MISTO = '__misto__';
+const DASH_CLIENTE_SEM = '__sem__';
+
+// Um lote é "misto" quando tem part numbers de montadoras diferentes.
+// RENAULT e RENAULT COLÔMBIA são a mesma montadora (só muda o programa/fluxo),
+// então um lote só com esses dois NÃO conta como misto - mesmo assim os dois
+// badges continuam aparecendo.
+function dashboard_lote_e_misto(array $clientes) {
+    $familias = [];
+    foreach ($clientes as $c) {
+        $familias[$c === CLIENTE_RENAULT_COLOMBIA ? 'RENAULT' : $c] = true;
+    }
+    return count($familias) > 1;
+}
+
+// Cor Bootstrap por cliente para os badges da tela.
+function dashboard_cor_cliente($cliente) {
+    switch (strtoupper($cliente)) {
+        case 'RENAULT': return 'bg-warning text-dark';
+        case CLIENTE_RENAULT_COLOMBIA: return 'cli-colombia';
+        case 'NISSAN': return 'bg-danger';
+        case 'HONDA': return 'bg-primary';
+        default: return 'bg-secondary';
+    }
+}
+
+// Badges de cliente de um lote (recebe a lista já ordenada).
+function dashboard_badges_cliente(array $clientes) {
+    if (!$clientes) {
+        return '<span class="text-muted" title="Nenhum part number identificado">—</span>';
+    }
+    $html = '';
+    if (dashboard_lote_e_misto($clientes)) {
+        $html .= '<span class="badge bg-dark me-1" title="Lote com part numbers de montadoras diferentes"><i class="fas fa-triangle-exclamation"></i> MISTO</span>';
+    }
+    foreach ($clientes as $c) {
+        $html .= '<span class="badge ' . dashboard_cor_cliente($c) . ' me-1">' . htmlspecialchars($c) . '</span>';
+    }
+    return $html;
+}
 
 // ===== EXPORTAÇÃO PARA EXCEL (lotes assinados) =====
 // Reaproveita os filtros de busca/data já aplicados na tela (exceto o de
@@ -30,6 +126,29 @@ if (isset($_GET['exportar'])) {
     if ($data_ate_exp !== '') {
         $where_exp[] = "l.data_expedicao <= ?";
         $params_exp[] = $data_ate_exp;
+    }
+
+    $cliente_exp = trim($_GET['cliente'] ?? '');
+    if ($cliente_exp !== '') {
+        $nomes_cli_exp = [];
+        foreach ($clientes_por_lote as $nome_lote => $lista_cli) {
+            if ($cliente_exp === DASH_CLIENTE_MISTO) {
+                $ok = dashboard_lote_e_misto($lista_cli);
+            } elseif ($cliente_exp === DASH_CLIENTE_SEM) {
+                $ok = count($lista_cli) === 0;
+            } else {
+                $ok = in_array($cliente_exp, $lista_cli, true);
+            }
+            if ($ok) {
+                $nomes_cli_exp[] = $nome_lote;
+            }
+        }
+        if ($nomes_cli_exp) {
+            $where_exp[] = "l.nome IN (" . implode(',', array_fill(0, count($nomes_cli_exp), '?')) . ")";
+            array_push($params_exp, ...$nomes_cli_exp);
+        } else {
+            $where_exp[] = "1=0";
+        }
     }
 
     $stmt_exp = $conn->prepare("SELECT l.* FROM lotes l WHERE " . implode(' AND ', $where_exp) . " ORDER BY l.criado_em DESC");
@@ -77,7 +196,14 @@ if (!in_array($status_filtro, ['criado', 'aguardando_assinatura', 'assinado'], t
 }
 $data_de = trim($_GET['data_de'] ?? '');
 $data_ate = trim($_GET['data_ate'] ?? '');
-$tem_filtro_ativo = $busca !== '' || $status_filtro !== '' || $data_de !== '' || $data_ate !== '';
+
+$cliente_filtro = trim($_GET['cliente'] ?? '');
+$opcoes_cliente_validas = array_merge($clientes_disponiveis, [DASH_CLIENTE_MISTO, DASH_CLIENTE_SEM]);
+if (!in_array($cliente_filtro, $opcoes_cliente_validas, true)) {
+    $cliente_filtro = '';
+}
+
+$tem_filtro_ativo = $busca !== '' || $status_filtro !== '' || $data_de !== '' || $data_ate !== '' || $cliente_filtro !== '';
 
 $where = [];
 $params = [];
@@ -98,6 +224,27 @@ if ($data_de !== '') {
 if ($data_ate !== '') {
     $where[] = "l.data_expedicao <= ?";
     $params[] = $data_ate;
+}
+if ($cliente_filtro !== '') {
+    $nomes_cli = [];
+    foreach ($clientes_por_lote as $nome_lote => $lista_cli) {
+        if ($cliente_filtro === DASH_CLIENTE_MISTO) {
+            $ok = dashboard_lote_e_misto($lista_cli);
+        } elseif ($cliente_filtro === DASH_CLIENTE_SEM) {
+            $ok = count($lista_cli) === 0;
+        } else {
+            $ok = in_array($cliente_filtro, $lista_cli, true);
+        }
+        if ($ok) {
+            $nomes_cli[] = $nome_lote;
+        }
+    }
+    if ($nomes_cli) {
+        $where[] = "l.nome IN (" . implode(',', array_fill(0, count($nomes_cli), '?')) . ")";
+        array_push($params, ...$nomes_cli);
+    } else {
+        $where[] = "1=0";
+    }
 }
 
 $where_sql = $where ? ('WHERE ' . implode(' AND ', $where)) : '';
@@ -246,6 +393,7 @@ $total_bipagens_livres = (int)$conn->query("SELECT COUNT(*) FROM validacoes WHER
             align-items: center;
         }
         .linha-tempo li:last-child { border-bottom: none; }
+        .badge.cli-colombia { background-color: #16a085; color: #fff; }
         .filtro-card {
             border-left: 5px solid #3498db;
         }
@@ -299,6 +447,9 @@ $total_bipagens_livres = (int)$conn->query("SELECT COUNT(*) FROM validacoes WHER
                 <a href="lotes.php" class="btn btn-outline-light me-2"><i class="fas fa-boxes"></i> Criar Lote</a>
                 <a href="leituras.php" class="btn btn-outline-light me-2"><i class="fas fa-list-check"></i> Leituras</a>
                 <a href="partnumbers_duplos.php" class="btn btn-outline-light me-2"><i class="fas fa-copy"></i> Etiqueta Dupla</a>
+                <?php if (usuario_e_admin()): ?>
+                <a href="clientes_partnumbers.php" class="btn btn-outline-light me-2"><i class="fas fa-tags"></i> Cliente / Part Number</a>
+                <?php endif; ?>
                 <a href="Expedicao.php" class="btn btn-outline-light me-2"><i class="fas fa-arrow-left"></i> Voltar</a>
                 <a href="logout.php" class="btn btn-outline-light"><i class="fas fa-sign-out-alt"></i> Sair</a>
             </div>
@@ -334,6 +485,7 @@ $total_bipagens_livres = (int)$conn->query("SELECT COUNT(*) FROM validacoes WHER
                 echo $busca !== '' ? '&busca=' . urlencode($busca) : '';
                 echo $data_de !== '' ? '&data_de=' . urlencode($data_de) : '';
                 echo $data_ate !== '' ? '&data_ate=' . urlencode($data_ate) : '';
+                echo $cliente_filtro !== '' ? '&cliente=' . urlencode($cliente_filtro) : '';
             ?>" class="btn btn-success btn-sm">
                 <i class="fas fa-file-excel"></i> Exportar Assinados (Excel)
             </a>
@@ -351,7 +503,7 @@ $total_bipagens_livres = (int)$conn->query("SELECT COUNT(*) FROM validacoes WHER
             <div class="collapse<?php echo $tem_filtro_ativo ? ' show' : ''; ?>" id="filtrosDashboard">
             <div class="card-body">
                 <form method="GET" class="row g-2 align-items-end">
-                    <div class="col-md-4 col-lg-4">
+                    <div class="col-md-4 col-lg-3">
                         <label class="form-label small fw-bold mb-1">Buscar</label>
                         <input type="text" name="busca" class="form-control form-control-sm"
                                placeholder="Lote, placa, motorista ou nota"
@@ -364,6 +516,17 @@ $total_bipagens_livres = (int)$conn->query("SELECT COUNT(*) FROM validacoes WHER
                             <option value="criado" <?php echo $status_filtro === 'criado' ? 'selected' : ''; ?>>Criado</option>
                             <option value="aguardando_assinatura" <?php echo $status_filtro === 'aguardando_assinatura' ? 'selected' : ''; ?>>Aguardando Assinatura</option>
                             <option value="assinado" <?php echo $status_filtro === 'assinado' ? 'selected' : ''; ?>>Assinado</option>
+                        </select>
+                    </div>
+                    <div class="col-md-2 col-lg-2">
+                        <label class="form-label small fw-bold mb-1">Cliente</label>
+                        <select name="cliente" class="form-select form-select-sm">
+                            <option value="" <?php echo $cliente_filtro === '' ? 'selected' : ''; ?>>Todos</option>
+                            <?php foreach ($clientes_disponiveis as $c): ?>
+                            <option value="<?php echo htmlspecialchars($c); ?>" <?php echo $cliente_filtro === $c ? 'selected' : ''; ?>><?php echo htmlspecialchars($c); ?></option>
+                            <?php endforeach; ?>
+                            <option value="<?php echo DASH_CLIENTE_MISTO; ?>" <?php echo $cliente_filtro === DASH_CLIENTE_MISTO ? 'selected' : ''; ?>>⚠ Misto (mais de um)</option>
+                            <option value="<?php echo DASH_CLIENTE_SEM; ?>" <?php echo $cliente_filtro === DASH_CLIENTE_SEM ? 'selected' : ''; ?>>Sem identificação</option>
                         </select>
                     </div>
                     <div class="col-md-2 col-lg-2">
@@ -408,6 +571,7 @@ $total_bipagens_livres = (int)$conn->query("SELECT COUNT(*) FROM validacoes WHER
                     <tr>
                         <th>Lote</th>
                         <th>Status</th>
+                        <th>Cliente</th>
                         <th>Criado em</th>
                         <th>Placa</th>
                         <th>Motorista</th>
@@ -424,6 +588,7 @@ $total_bipagens_livres = (int)$conn->query("SELECT COUNT(*) FROM validacoes WHER
                     <tr class="linha-lote status-<?php echo htmlspecialchars($lote['status']); ?>">
                         <td><span class="lote-nome"><i class="fas fa-box"></i> <?php echo htmlspecialchars($lote['nome']); ?></span></td>
                         <td><span class="badge <?php echo $classe_status; ?>"><?php echo $rotulo_status; ?></span></td>
+                        <td><?php echo dashboard_badges_cliente($clientes_por_lote[$lote['nome']] ?? []); ?></td>
                         <td>
                             <small><?php echo htmlspecialchars($lote['criado_em']); ?><br>
                             <span class="text-muted">por <?php echo htmlspecialchars($lote['usuario']); ?></span></small>
@@ -477,6 +642,7 @@ $total_bipagens_livres = (int)$conn->query("SELECT COUNT(*) FROM validacoes WHER
                     <div class="modal-header">
                         <h5 class="modal-title"><i class="fas fa-box"></i> Lote <?php echo htmlspecialchars($lote['nome']); ?>
                             <span class="badge <?php echo $classe_status; ?>"><?php echo $rotulo_status; ?></span>
+                            <?php echo dashboard_badges_cliente($clientes_por_lote[$lote['nome']] ?? []); ?>
                         </h5>
                         <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
                     </div>
@@ -549,6 +715,7 @@ $total_bipagens_livres = (int)$conn->query("SELECT COUNT(*) FROM validacoes WHER
                                 <thead>
                                     <tr>
                                         <th>ID</th>
+                                        <th>Cliente</th>
                                         <th>Part Number Produção</th>
                                         <th>Part Number Expedição</th>
                                         <th>Resultado</th>
@@ -559,8 +726,20 @@ $total_bipagens_livres = (int)$conn->query("SELECT COUNT(*) FROM validacoes WHER
                                 </thead>
                                 <tbody>
                                     <?php foreach ($itens_por_lote[$lote['id']] as $item): ?>
-                                    <tr>
+                                    <?php
+                                    $cli_item = cliente_da_bipagem($item['part_number1'], $item['part_number2']);
+                                    $clientes_lote_atual = $clientes_por_lote[$lote['nome']] ?? [];
+                                    $item_destoa = $cli_item !== null && dashboard_lote_e_misto($clientes_lote_atual);
+                                    ?>
+                                    <tr<?php echo $item_destoa ? ' class="table-warning"' : ''; ?>>
                                         <td><?php echo (int)$item['id']; ?></td>
+                                        <td>
+                                            <?php if ($cli_item !== null): ?>
+                                            <span class="badge <?php echo dashboard_cor_cliente($cli_item); ?>"><?php echo htmlspecialchars($cli_item); ?></span>
+                                            <?php else: ?>
+                                            <span class="text-muted">—</span>
+                                            <?php endif; ?>
+                                        </td>
                                         <td><span class="badge bg-dark"><?php echo htmlspecialchars($item['part_number1']); ?></span></td>
                                         <td><span class="badge bg-secondary"><?php echo htmlspecialchars($item['part_number2']); ?></span></td>
                                         <td>

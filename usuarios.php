@@ -125,6 +125,7 @@ function rotulo_tipo_usuario($tipo) {
                 <div class="text-muted" style="color:#bdc3c7 !important;">Logado como: <?php echo htmlspecialchars($_SESSION['usuario']); ?> (admin)</div>
             </div>
             <div>
+                <a href="clientes_partnumbers.php" class="btn btn-outline-light me-2"><i class="fas fa-tags"></i> Cliente / Part Number</a>
                 <a href="Expedicao.php" class="btn btn-outline-light me-2"><i class="fas fa-arrow-left"></i> Voltar</a>
                 <a href="logout.php" class="btn btn-outline-light"><i class="fas fa-sign-out-alt"></i> Sair</a>
             </div>

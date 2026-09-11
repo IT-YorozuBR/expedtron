@@ -174,6 +174,18 @@ function get_auth_conn() {
         usuario TEXT NOT NULL
     )");
 
+    // Ajuste manual (só admin, tela clientes_partnumbers.php) do cliente de um
+    // part number. Tem prioridade sobre a planilha Parts Yorozu.xlsx, o mapa
+    // de equivalência e a heurística por sufixo (ver cliente_da_bipagem() em
+    // parts_yorozu.php). `codigo` é sempre normalizado
+    // (normalizar_codigo_parts_yorozu): só A-Z0-9, maiúsculo.
+    $conn->exec("CREATE TABLE IF NOT EXISTS part_number_clientes (
+        codigo TEXT PRIMARY KEY,
+        cliente TEXT NOT NULL,
+        atualizado_por TEXT,
+        atualizado_em TEXT NOT NULL
+    )");
+
     return $conn;
 }
 

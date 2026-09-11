@@ -209,11 +209,10 @@ function extrair_part_number_etiqueta_producao($etiqueta) {
 // algo que não é etiqueta de produção (código de expedição, URL, número solto).
 //
 // Padrão observado em ~3.800 leituras válidas do histórico: toda etiqueta de
-// produção legítima tem entre 24 e 30 caracteres e TERMINA em "M" + 6 a 10
-// dígitos (o número de série), que aparece uma única vez. Pode haver outros
-// trechos "M<dígitos>" ANTES (código de planta etc.), por isso a checagem é
-// ancorada no FIM da string e conta só ocorrências de "M" seguido de >= 6
-// dígitos - não "quantos M tem".
+// produção legítima tem no máximo 30 caracteres. Qualquer coisa mais longa é
+// quase sempre duas leituras grudadas no mesmo bipe. A checagem é SÓ por
+// comprimento - as verificações antigas de "quantos números de série" e
+// "termina em número de série" foram removidas.
 //
 // Retorna null se está no padrão, ou uma string curta com o motivo se não está.
 // NÃO se aplica a códigos curtos de equivalência (Colômbia, < 13 caracteres),
@@ -222,13 +221,6 @@ function extrair_part_number_etiqueta_producao($etiqueta) {
 function etiqueta_producao_fora_do_padrao($etiqueta) {
     if (strlen($etiqueta) > 32) {
         return "comprimento " . strlen($etiqueta) . " (máximo legítimo observado: 30)";
-    }
-    $n_seriais = preg_match_all('/M\d{6,}/', $etiqueta);
-    if ($n_seriais >= 2) {
-        return "contém $n_seriais números de série - parece mais de uma etiqueta no mesmo bipe";
-    }
-    if (!preg_match('/M\d{6,}$/', $etiqueta)) {
-        return "não termina em número de série (M + dígitos) - pode ter outro código colado no fim";
     }
     return null;
 }
@@ -436,29 +428,26 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             // checagem de duplicidade logo abaixo não pega, e a peça acaba contada duas
             // vezes (foi assim que a nota id 3501/3505 foi liberada em dobro).
             //
-            // Enquanto BLOQUEAR_ETIQUETA_FORA_PADRAO não estiver ligado, apenas registra
-            // no log e deixa passar - período de observação para confirmar que nenhuma
-            // etiqueta legítima cai na regra antes de virar bloqueio de verdade.
+            // Bloqueio sempre ativo: a etiqueta longa demais é barrada na hora, sem
+            // depender de nenhuma env var. A outra metade ("já tem uma igual liberada")
+            // é tratada pela checagem de duplicidade logo abaixo.
             if (!$eh_codigo_curto_sem_serial) {
                 $motivo_fora_padrao = etiqueta_producao_fora_do_padrao($etiqueta);
                 if ($motivo_fora_padrao !== null) {
                     $usuario_fp = $_SESSION['usuario'] ?? 'SISTEMA';
-                    $bloquear = getenv('BLOQUEAR_ETIQUETA_FORA_PADRAO') === '1';
                     log_message(
-                        $bloquear ? "warning" : "info",
-                        ($bloquear ? "Etiqueta de produção fora do padrão - BLOQUEADA" : "Etiqueta de produção fora do padrão - SÓ AVISO (bloqueio desligado)")
+                        "warning",
+                        "Etiqueta de produção fora do padrão - BLOQUEADA"
                         . " - Motivo: $motivo_fora_padrao, Código: $etiqueta, PartNumber: $part_number, Usuário: $usuario_fp"
                     );
-                    if ($bloquear) {
-                        $_SESSION['aviso'] = "Etiqueta de produção fora do padrão ($motivo_fora_padrao). Bipe uma etiqueta de cada vez, só a etiqueta de produção.";
-                        try {
-                            $conn->prepare("INSERT INTO validacoes (part_number1, part_number2, resultado, data, hora, usuario, codigo_expedicao, etiqueta_producao, eh_etiqueta_dupla) VALUES (?, ?, 'DUPLICADO', ?, ?, ?, ?, ?, ?)")
-                                ->execute([$part_number, '-', date('Y-m-d'), date('H:i:s'), $usuario_fp, '', $etiqueta, $eh_dupla ? 1 : 0]);
-                        } catch (PDOException $e) {
-                            log_message("error", "Erro ao registrar etiqueta fora do padrão: " . $e->getMessage());
-                        }
-                        break;
+                    $_SESSION['aviso'] = "Etiqueta de produção fora do padrão ($motivo_fora_padrao). Bipe uma etiqueta de cada vez, só a etiqueta de produção.";
+                    try {
+                        $conn->prepare("INSERT INTO validacoes (part_number1, part_number2, resultado, data, hora, usuario, codigo_expedicao, etiqueta_producao, eh_etiqueta_dupla) VALUES (?, ?, 'DUPLICADO', ?, ?, ?, ?, ?, ?)")
+                            ->execute([$part_number, '-', date('Y-m-d'), date('H:i:s'), $usuario_fp, '', $etiqueta, $eh_dupla ? 1 : 0]);
+                    } catch (PDOException $e) {
+                        log_message("error", "Erro ao registrar etiqueta fora do padrão: " . $e->getMessage());
                     }
+                    break;
                 }
             }
 

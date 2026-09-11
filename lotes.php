@@ -166,14 +166,19 @@ $grupos_livres_pagina = array_slice($grupos_livres, $pg['offset'], $pg['tamanho_
             </div>
 
             <?php
-            // Monta os badges do "Part Number Produção": normalmente só o badge
-            // escuro com o part_number1; quando a bipagem veio do fluxo Colômbia,
-            // exibe o PN Brasil equivalente + um selo "COLÔMBIA". Só exibição.
+            // Monta os badges do "Part Number Produção": badge escuro com o
+            // código bipado na produção (normalmente o Renault); quando a
+            // bipagem veio do fluxo Colômbia, acrescenta um selo
+            // "🇨🇴 COLÔMBIA: <código equivalente Yorozu>". Só exibição.
             function lotes_badge_pn_producao($part_number1, $part_number2, $mapa_equivalencia, $classe = 'bg-dark') {
                 $info = pn_exibicao_lote($part_number1, $part_number2, $mapa_equivalencia);
-                $html = '<span class="badge ' . $classe . '">' . htmlspecialchars($info['part_number']) . '</span>';
+                $html = '<span class="badge ' . $classe . '">' . htmlspecialchars($info['part_number_cliente']) . '</span>';
                 if ($info['eh_colombia']) {
-                    $html .= ' <span class="badge bg-warning text-dark">🇨🇴 COLÔMBIA</span>';
+                    $selo = '🇨🇴 COLÔMBIA';
+                    if (!empty($info['part_number']) && $info['part_number'] !== $info['part_number_cliente']) {
+                        $selo .= ': ' . htmlspecialchars($info['part_number']);
+                    }
+                    $html .= ' <span class="badge bg-warning text-dark">' . $selo . '</span>';
                 }
                 return $html;
             }
