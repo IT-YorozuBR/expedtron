@@ -611,6 +611,10 @@ $total_bipagens_livres = (int)$conn->query("SELECT COUNT(*) FROM validacoes WHER
                             <a href="assinar_lote.php?id=<?php echo $lote['id']; ?>" class="btn btn-sm btn-warning" title="Coletar Assinatura">
                                 <i class="fas fa-signature"></i>
                             </a>
+                            <?php elseif ($lote['status'] === 'assinado' && usuario_e_admin()): ?>
+                            <a href="confirmar_lote.php?id=<?php echo $lote['id']; ?>" class="btn btn-sm btn-outline-dark" title="Editar Dados (lote já assinado - admin)">
+                                <i class="fas fa-user-shield"></i>
+                            </a>
                             <?php endif; ?>
                             <button class="btn btn-sm btn-outline-primary" data-bs-toggle="modal" data-bs-target="#modalLote<?php echo $lote['id']; ?>" title="Ver Detalhes">
                                 <i class="fas fa-eye"></i>
@@ -704,7 +708,7 @@ $total_bipagens_livres = (int)$conn->query("SELECT COUNT(*) FROM validacoes WHER
 
                         <div class="d-flex justify-content-between align-items-center mb-2">
                             <dt class="text-uppercase text-muted mb-0" style="font-size:0.75rem;">Bipagens do Lote</dt>
-                            <?php if ($lote['status'] !== 'assinado'): ?>
+                            <?php if ($lote['status'] !== 'assinado' || usuario_e_admin()): ?>
                             <a href="lote_bipagens.php?id=<?php echo $lote['id']; ?>" class="btn btn-sm btn-outline-primary">
                                 <i class="fas fa-pen-to-square"></i> Adicionar / Remover Bipagens
                             </a>
@@ -771,6 +775,10 @@ $total_bipagens_livres = (int)$conn->query("SELECT COUNT(*) FROM validacoes WHER
                         <?php elseif ($lote['status'] === 'aguardando_assinatura'): ?>
                         <a href="confirmar_lote.php?id=<?php echo $lote['id']; ?>" class="btn btn-outline-primary">
                             <i class="fas fa-pen"></i> Editar Dados
+                        </a>
+                        <?php elseif ($lote['status'] === 'assinado' && usuario_e_admin()): ?>
+                        <a href="confirmar_lote.php?id=<?php echo $lote['id']; ?>" class="btn btn-outline-dark">
+                            <i class="fas fa-user-shield"></i> Editar Dados (Admin)
                         </a>
                         <?php endif; ?>
                         <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">Fechar</button>

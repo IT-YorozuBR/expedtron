@@ -1,0 +1,49 @@
+ETIQUETAS DE TESTE - Part Number 544015RA0A (cadastrado como ETIQUETA DUPLA)
+==============================================================================
+
+Este part number já está na lista de "Part Numbers Etiqueta Dupla" - cada
+peça abaixo precisa de 2 leituras (ler a etiqueta de produção 2 vezes) antes
+de liberar. A 1ª leitura libera; a 2ª mescla como a 2ª etiqueta física da
+mesma peça (não gera bipagem extra).
+
+------------------------------------------------------------------------
+PEÇA 1
+------------------------------------------------------------------------
+Etiqueta de produção (ler 2 vezes seguidas):
+    B81544015RA0A8M0023700001
+
+Etiqueta de expedição (usar depois de cada leitura da etiqueta de produção):
+    EXP-544015RA0A-PECA1
+
+------------------------------------------------------------------------
+PEÇA 2
+------------------------------------------------------------------------
+Etiqueta de produção (ler 2 vezes seguidas):
+    B81544015RA0A8M0023700002
+
+Etiqueta de expedição:
+    EXP-544015RA0A-PECA2
+
+------------------------------------------------------------------------
+PEÇA 3
+------------------------------------------------------------------------
+Etiqueta de produção (ler 2 vezes seguidas):
+    B81544015RA0A8M0023700003
+
+Etiqueta de expedição:
+    EXP-544015RA0A-PECA3
+
+==============================================================================
+Ideias de teste possíveis com essas 3 peças:
+- Fluxo normal: ler as 2 etiquetas de cada peça até o fim, uma peça de cada
+  vez, e confirmar que cada uma vira 1 bipagem com "x2".
+- Cenário de risco (ver conversa anterior): ler só a 1ª etiqueta da Peça 1,
+  depois ler a 1ª etiqueta da Peça 2 SEM completar a Peça 1 - isso faz a
+  leitura da Peça 2 ser tratada como a "2ª etiqueta" da Peça 1 (mesclada
+  incorretamente), já que o agrupamento usa só Part Number + usuário, não o
+  código da etiqueta.
+- Testar remover/recadastrar 544015RA0A na lista de etiqueta dupla com uma
+  peça "no meio do caminho" (só 1 etiqueta lida) para ver o comportamento
+  descrito na conversa.
+
+Este arquivo (ETIQUETAS_TESTE_544015RA0A.txt) pode ser apagado depois do teste.

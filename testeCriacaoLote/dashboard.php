@@ -2,17 +2,114 @@
 require_once __DIR__ . '/auth.php';
 require_once __DIR__ . '/paginacao.php';
 require_once __DIR__ . '/xlsx_writer.php';
+require_once __DIR__ . '/parts_yorozu.php';
+require_once __DIR__ . '/codigos_equivalencia.php';
 exigir_lider();
 
 $conn = get_auth_conn();
 
-// ===== EXPORTAÇÃO PARA EXCEL (lotes assinados) =====
+// ===== CLIENTE POR LOTE =====
+// Descobre o(s) cliente(s) de cada lote a partir dos part numbers das suas
+// bipagens (ver cliente_da_bipagem() em parts_yorozu.php). Feito em PHP
+// porque a identificação cruza planilha + mapa de equivalência + heurística,
+// o que não dá para fazer em SQL. Um lote pode ter mais de um cliente
+// ("misto") ou nenhum identificado.
+$clientes_por_lote = [];
+foreach ($conn->query("SELECT nome FROM lotes")->fetchAll(PDO::FETCH_COLUMN) as $nome_lote) {
+    $clientes_por_lote[$nome_lote] = [];
+}
+$stmt_cli = $conn->query("
+    SELECT lote_nome, part_number1, part_number2
+    FROM validacoes
+    WHERE lote_nome IS NOT NULL AND lote_nome <> ''
+    GROUP BY lote_nome, part_number1, part_number2
+");
+foreach ($stmt_cli->fetchAll(PDO::FETCH_ASSOC) as $r) {
+    $cli = cliente_da_bipagem($r['part_number1'], $r['part_number2']);
+    if ($cli === null) {
+        continue;
+    }
+    $clientes_por_lote[$r['lote_nome']][$cli] = true;
+}
+foreach ($clientes_por_lote as $nome_lote => $set) {
+    $lista = array_keys($set);
+    // ordena pelos clientes conhecidos primeiro, resto em ordem alfabética
+    usort($lista, function ($a, $b) {
+        $ia = array_search($a, CLIENTES_YOROZU_CONHECIDOS, true);
+        $ib = array_search($b, CLIENTES_YOROZU_CONHECIDOS, true);
+        $ia = $ia === false ? 99 : $ia;
+        $ib = $ib === false ? 99 : $ib;
+        return $ia === $ib ? strcmp($a, $b) : $ia - $ib;
+    });
+    $clientes_por_lote[$nome_lote] = $lista;
+}
+
+// Opções do filtro de cliente: união de todos os clientes achados.
+$clientes_disponiveis = [];
+foreach ($clientes_por_lote as $lista) {
+    foreach ($lista as $c) {
+        $clientes_disponiveis[$c] = true;
+    }
+}
+$clientes_disponiveis = array_keys($clientes_disponiveis);
+usort($clientes_disponiveis, function ($a, $b) {
+    $ia = array_search($a, CLIENTES_YOROZU_CONHECIDOS, true);
+    $ib = array_search($b, CLIENTES_YOROZU_CONHECIDOS, true);
+    $ia = $ia === false ? 99 : $ia;
+    $ib = $ib === false ? 99 : $ib;
+    return $ia === $ib ? strcmp($a, $b) : $ia - $ib;
+});
+
+// Valores especiais do filtro além dos nomes de cliente.
+const DASH_CLIENTE_MISTO = '__misto__';
+const DASH_CLIENTE_SEM = '__sem__';
+
+// Um lote é "misto" quando tem part numbers de montadoras diferentes.
+// RENAULT e RENAULT COLÔMBIA são a mesma montadora (só muda o programa/fluxo),
+// então um lote só com esses dois NÃO conta como misto - mesmo assim os dois
+// badges continuam aparecendo.
+function dashboard_lote_e_misto(array $clientes) {
+    $familias = [];
+    foreach ($clientes as $c) {
+        $familias[$c === CLIENTE_RENAULT_COLOMBIA ? 'RENAULT' : $c] = true;
+    }
+    return count($familias) > 1;
+}
+
+// Cor Bootstrap por cliente para os badges da tela.
+function dashboard_cor_cliente($cliente) {
+    switch (strtoupper($cliente)) {
+        case 'RENAULT': return 'bg-warning text-dark';
+        case CLIENTE_RENAULT_COLOMBIA: return 'cli-colombia';
+        case 'NISSAN': return 'bg-danger';
+        case 'HONDA': return 'bg-primary';
+        default: return 'bg-secondary';
+    }
+}
+
+// Badges de cliente de um lote (recebe a lista já ordenada).
+function dashboard_badges_cliente(array $clientes) {
+    if (!$clientes) {
+        return '<span class="text-muted" title="Nenhum part number identificado">—</span>';
+    }
+    $html = '';
+    if (dashboard_lote_e_misto($clientes)) {
+        $html .= '<span class="badge bg-dark me-1" title="Lote com part numbers de montadoras diferentes"><i class="fas fa-triangle-exclamation"></i> MISTO</span>';
+    }
+    foreach ($clientes as $c) {
+        $html .= '<span class="badge ' . dashboard_cor_cliente($c) . ' me-1">' . htmlspecialchars($c) . '</span>';
+    }
+    return $html;
+}
+
+// ===== EXPORTAÇÃO PARA EXCEL (lotes finalizados) =====
 // Reaproveita os filtros de busca/data já aplicados na tela (exceto o de
-// status, que é forçado para "assinado"), mas ignora a paginação - traz
-// todos os lotes assinados que batem com o filtro. A Nota fica em primeiro
-// porque é o dado usado para localizar o lote depois.
+// status, que é forçado para "finalizado" - o verdadeiro estado final agora
+// que existe a assinatura do líder depois da do motorista), mas ignora a
+// paginação - traz todos os lotes finalizados que batem com o filtro. A
+// Nota fica em primeiro porque é o dado usado para localizar o lote depois.
 if (isset($_GET['exportar'])) {
-    $where_exp = ["l.status = 'assinado'"];
+    $where_exp = ["l.status = 'finalizado'"];
     $params_exp = [];
 
     $busca_exp = trim($_GET['busca'] ?? '');
@@ -32,12 +129,35 @@ if (isset($_GET['exportar'])) {
         $params_exp[] = $data_ate_exp;
     }
 
+    $cliente_exp = trim($_GET['cliente'] ?? '');
+    if ($cliente_exp !== '') {
+        $nomes_cli_exp = [];
+        foreach ($clientes_por_lote as $nome_lote => $lista_cli) {
+            if ($cliente_exp === DASH_CLIENTE_MISTO) {
+                $ok = dashboard_lote_e_misto($lista_cli);
+            } elseif ($cliente_exp === DASH_CLIENTE_SEM) {
+                $ok = count($lista_cli) === 0;
+            } else {
+                $ok = in_array($cliente_exp, $lista_cli, true);
+            }
+            if ($ok) {
+                $nomes_cli_exp[] = $nome_lote;
+            }
+        }
+        if ($nomes_cli_exp) {
+            $where_exp[] = "l.nome IN (" . implode(',', array_fill(0, count($nomes_cli_exp), '?')) . ")";
+            array_push($params_exp, ...$nomes_cli_exp);
+        } else {
+            $where_exp[] = "1=0";
+        }
+    }
+
     $stmt_exp = $conn->prepare("SELECT l.* FROM lotes l WHERE " . implode(' AND ', $where_exp) . " ORDER BY l.criado_em DESC");
     $stmt_exp->execute($params_exp);
     $lotes_exp = $stmt_exp->fetchAll(PDO::FETCH_ASSOC);
 
     $linhas_exp = [
-        ['Nota', 'Criado em', 'Placa', 'Motorista', 'Volume', 'Expedição']
+        ['Nota', 'Criado em', 'Placa', 'Motorista', 'Volume', 'Expedição', 'Caminhão']
     ];
     foreach ($lotes_exp as $l) {
         $linhas_exp[] = [
@@ -47,11 +167,12 @@ if (isset($_GET['exportar'])) {
             $l['motorista'] !== null ? (string)$l['motorista'] : '-',
             $l['volume'] !== null ? (string)$l['volume'] : '-',
             $l['data_expedicao'] !== null ? (string)$l['data_expedicao'] : '-',
+            $l['caminhao_id'] !== null ? titulo_caminhao((int)$l['caminhao_id']) : '-',
         ];
     }
 
-    $filename_exp = "lotes_assinados_" . date('Y-m-d_H-i-s') . ".xlsx";
-    exportar_xlsx_multiplas_planilhas(['Lotes Assinados' => $linhas_exp], $filename_exp);
+    $filename_exp = "lotes_finalizados_" . date('Y-m-d_H-i-s') . ".xlsx";
+    exportar_xlsx_multiplas_planilhas(['Lotes Finalizados' => $linhas_exp], $filename_exp);
 }
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'excluir_lote') {
@@ -72,12 +193,19 @@ unset($_SESSION['aviso'], $_SESSION['sucesso']);
 // ===== FILTROS =====
 $busca = trim($_GET['busca'] ?? '');
 $status_filtro = $_GET['status'] ?? '';
-if (!in_array($status_filtro, ['criado', 'aguardando_assinatura', 'assinado'], true)) {
+if (!in_array($status_filtro, ['criado', 'aguardando_assinatura', 'assinado', 'finalizado'], true)) {
     $status_filtro = '';
 }
 $data_de = trim($_GET['data_de'] ?? '');
 $data_ate = trim($_GET['data_ate'] ?? '');
-$tem_filtro_ativo = $busca !== '' || $status_filtro !== '' || $data_de !== '' || $data_ate !== '';
+
+$cliente_filtro = trim($_GET['cliente'] ?? '');
+$opcoes_cliente_validas = array_merge($clientes_disponiveis, [DASH_CLIENTE_MISTO, DASH_CLIENTE_SEM]);
+if (!in_array($cliente_filtro, $opcoes_cliente_validas, true)) {
+    $cliente_filtro = '';
+}
+
+$tem_filtro_ativo = $busca !== '' || $status_filtro !== '' || $data_de !== '' || $data_ate !== '' || $cliente_filtro !== '';
 
 $where = [];
 $params = [];
@@ -98,6 +226,27 @@ if ($data_de !== '') {
 if ($data_ate !== '') {
     $where[] = "l.data_expedicao <= ?";
     $params[] = $data_ate;
+}
+if ($cliente_filtro !== '') {
+    $nomes_cli = [];
+    foreach ($clientes_por_lote as $nome_lote => $lista_cli) {
+        if ($cliente_filtro === DASH_CLIENTE_MISTO) {
+            $ok = dashboard_lote_e_misto($lista_cli);
+        } elseif ($cliente_filtro === DASH_CLIENTE_SEM) {
+            $ok = count($lista_cli) === 0;
+        } else {
+            $ok = in_array($cliente_filtro, $lista_cli, true);
+        }
+        if ($ok) {
+            $nomes_cli[] = $nome_lote;
+        }
+    }
+    if ($nomes_cli) {
+        $where[] = "l.nome IN (" . implode(',', array_fill(0, count($nomes_cli), '?')) . ")";
+        array_push($params, ...$nomes_cli);
+    } else {
+        $where[] = "1=0";
+    }
 }
 
 $where_sql = $where ? ('WHERE ' . implode(' AND ', $where)) : '';
@@ -129,7 +278,8 @@ $stmt_lotes = $conn->prepare("
             WHEN 'criado' THEN 1
             WHEN 'aguardando_assinatura' THEN 2
             WHEN 'assinado' THEN 3
-            ELSE 4
+            WHEN 'finalizado' THEN 4
+            ELSE 5
         END,
         l.criado_em DESC
     LIMIT ? OFFSET ?
@@ -158,6 +308,29 @@ foreach ($lotes as $lote) {
 }
 
 $total_bipagens_livres = (int)$conn->query("SELECT COUNT(*) FROM validacoes WHERE lote_nome IS NULL AND resultado = 'LIBERADO' AND elegivel_lote = 1")->fetchColumn();
+
+// ===== AGRUPAMENTO POR CAMINHÃO =====
+// Para cada caminhão representado na página atual (lotes vindos do upload de
+// XML - ver criar_caminhao() em upload_xml.php), busca o caminhão e TODOS os
+// seus lotes (não só os desta página) para montar o cabeçalho de grupo e a
+// contagem "X/Y notas finalizadas" corretamente, mesmo se algum lote do
+// mesmo caminhão estiver fora do filtro/página atual.
+$caminhoes_da_pagina = array_values(array_unique(array_filter(array_column($lotes, 'caminhao_id'))));
+$caminhoes_info = [];
+foreach ($caminhoes_da_pagina as $caminhao_id) {
+    $lotes_do_caminhao = listar_lotes_do_caminhao((int)$caminhao_id);
+    $caminhoes_info[$caminhao_id] = [
+        'caminhao' => buscar_caminhao((int)$caminhao_id),
+        'lotes' => $lotes_do_caminhao,
+        'total_notas' => count($lotes_do_caminhao),
+        'notas_finalizadas' => count(array_filter($lotes_do_caminhao, function ($l) { return $l['status'] === 'finalizado'; })),
+        // Todas as notas com bipagem completa? Só então dá para confirmar os dados do caminhão.
+        'todas_completas' => !empty($lotes_do_caminhao) && !in_array(false, array_map(function ($l) { return lote_esperado_completo($l['id']); }, $lotes_do_caminhao), true),
+    ];
+}
+// Controla, durante o loop de renderização da tabela, se o cabeçalho de um
+// caminhão já foi exibido - evita repetir o cabeçalho a cada lote dele.
+$caminhoes_ja_exibidos = [];
 
 ?>
 <!DOCTYPE html>
@@ -246,6 +419,7 @@ $total_bipagens_livres = (int)$conn->query("SELECT COUNT(*) FROM validacoes WHER
             align-items: center;
         }
         .linha-tempo li:last-child { border-bottom: none; }
+        .badge.cli-colombia { background-color: #16a085; color: #fff; }
         .filtro-card {
             border-left: 5px solid #3498db;
         }
@@ -286,6 +460,19 @@ $total_bipagens_livres = (int)$conn->query("SELECT COUNT(*) FROM validacoes WHER
         .lote-table tbody tr.status-assinado td:first-child {
             border-left-color: #27ae60;
         }
+        .lote-table tbody tr.status-finalizado td:first-child {
+            border-left-color: #1b2028;
+        }
+        .caminhao-header td {
+            background-color: #eef2f5;
+            font-weight: bold;
+        }
+        .caminhao-header.caminhao-completo td {
+            background-color: #d4edda;
+        }
+        .lote-subrow td:first-child {
+            padding-left: 2rem;
+        }
     </style>
 </head>
 <body>
@@ -299,6 +486,9 @@ $total_bipagens_livres = (int)$conn->query("SELECT COUNT(*) FROM validacoes WHER
                 <a href="lotes.php" class="btn btn-outline-light me-2"><i class="fas fa-boxes"></i> Criar Lote</a>
                 <a href="leituras.php" class="btn btn-outline-light me-2"><i class="fas fa-list-check"></i> Leituras</a>
                 <a href="partnumbers_duplos.php" class="btn btn-outline-light me-2"><i class="fas fa-copy"></i> Etiqueta Dupla</a>
+                <?php if (usuario_e_admin()): ?>
+                <a href="clientes_partnumbers.php" class="btn btn-outline-light me-2"><i class="fas fa-tags"></i> Cliente / Part Number</a>
+                <?php endif; ?>
                 <a href="Expedicao.php" class="btn btn-outline-light me-2"><i class="fas fa-arrow-left"></i> Voltar</a>
                 <a href="logout.php" class="btn btn-outline-light"><i class="fas fa-sign-out-alt"></i> Sair</a>
             </div>
@@ -335,8 +525,9 @@ $total_bipagens_livres = (int)$conn->query("SELECT COUNT(*) FROM validacoes WHER
                 echo $busca !== '' ? '&busca=' . urlencode($busca) : '';
                 echo $data_de !== '' ? '&data_de=' . urlencode($data_de) : '';
                 echo $data_ate !== '' ? '&data_ate=' . urlencode($data_ate) : '';
+                echo $cliente_filtro !== '' ? '&cliente=' . urlencode($cliente_filtro) : '';
             ?>" class="btn btn-success btn-sm">
-                <i class="fas fa-file-excel"></i> Exportar Assinados (Excel)
+                <i class="fas fa-file-excel"></i> Exportar Finalizados (Excel)
             </a>
         </div>
 
@@ -352,7 +543,7 @@ $total_bipagens_livres = (int)$conn->query("SELECT COUNT(*) FROM validacoes WHER
             <div class="collapse<?php echo $tem_filtro_ativo ? ' show' : ''; ?>" id="filtrosDashboard">
             <div class="card-body">
                 <form method="GET" class="row g-2 align-items-end">
-                    <div class="col-md-4 col-lg-4">
+                    <div class="col-md-4 col-lg-3">
                         <label class="form-label small fw-bold mb-1">Buscar</label>
                         <input type="text" name="busca" class="form-control form-control-sm"
                                placeholder="Lote, placa, motorista ou nota"
@@ -365,6 +556,18 @@ $total_bipagens_livres = (int)$conn->query("SELECT COUNT(*) FROM validacoes WHER
                             <option value="criado" <?php echo $status_filtro === 'criado' ? 'selected' : ''; ?>>Criado</option>
                             <option value="aguardando_assinatura" <?php echo $status_filtro === 'aguardando_assinatura' ? 'selected' : ''; ?>>Aguardando Assinatura</option>
                             <option value="assinado" <?php echo $status_filtro === 'assinado' ? 'selected' : ''; ?>>Assinado</option>
+                            <option value="finalizado" <?php echo $status_filtro === 'finalizado' ? 'selected' : ''; ?>>Finalizado</option>
+                        </select>
+                    </div>
+                    <div class="col-md-2 col-lg-2">
+                        <label class="form-label small fw-bold mb-1">Cliente</label>
+                        <select name="cliente" class="form-select form-select-sm">
+                            <option value="" <?php echo $cliente_filtro === '' ? 'selected' : ''; ?>>Todos</option>
+                            <?php foreach ($clientes_disponiveis as $c): ?>
+                            <option value="<?php echo htmlspecialchars($c); ?>" <?php echo $cliente_filtro === $c ? 'selected' : ''; ?>><?php echo htmlspecialchars($c); ?></option>
+                            <?php endforeach; ?>
+                            <option value="<?php echo DASH_CLIENTE_MISTO; ?>" <?php echo $cliente_filtro === DASH_CLIENTE_MISTO ? 'selected' : ''; ?>>⚠ Misto (mais de um)</option>
+                            <option value="<?php echo DASH_CLIENTE_SEM; ?>" <?php echo $cliente_filtro === DASH_CLIENTE_SEM ? 'selected' : ''; ?>>Sem identificação</option>
                         </select>
                     </div>
                     <div class="col-md-2 col-lg-2">
@@ -409,6 +612,7 @@ $total_bipagens_livres = (int)$conn->query("SELECT COUNT(*) FROM validacoes WHER
                     <tr>
                         <th>Lote</th>
                         <th>Status</th>
+                        <th>Cliente</th>
                         <th>Criado em</th>
                         <th>Placa</th>
                         <th>Motorista</th>
@@ -429,7 +633,72 @@ $total_bipagens_livres = (int)$conn->query("SELECT COUNT(*) FROM validacoes WHER
                         $progresso_lote = $lote['origem'] === 'edi' ? progresso_itens_esperados_lote($lote['id']) : [];
                         $lote_esperado_incompleto = !empty($progresso_lote) && !lote_esperado_completo($lote['id']);
                     ?>
-                    <tr class="linha-lote status-<?php echo htmlspecialchars($lote['status']); ?>">
+                    <?php if ($lote['caminhao_id'] !== null && !isset($caminhoes_ja_exibidos[$lote['caminhao_id']])): ?>
+                    <?php
+                        $caminhoes_ja_exibidos[$lote['caminhao_id']] = true;
+                        $info_caminhao = $caminhoes_info[$lote['caminhao_id']];
+                        list($rotulo_status_cam, $classe_status_cam) = rotulo_status_caminhao($info_caminhao['caminhao']['status']);
+                        $eh_completo_cam = $info_caminhao['caminhao']['status'] === 'completo';
+                    ?>
+                    <tr class="caminhao-header<?php echo $eh_completo_cam ? ' caminhao-completo' : ''; ?>">
+                        <td colspan="11">
+                            <i class="fas fa-truck"></i> <?php echo htmlspecialchars(titulo_caminhao((int)$lote['caminhao_id'])); ?>
+                            <span class="badge <?php echo $classe_status_cam; ?> ms-1"><?php echo htmlspecialchars($rotulo_status_cam); ?></span>
+                            <span class="badge bg-light text-dark border ms-1">
+                                <?php echo $info_caminhao['notas_finalizadas']; ?>/<?php echo $info_caminhao['total_notas']; ?> nota(s) finalizadas
+                            </span>
+                            <?php if (!empty($info_caminhao['caminhao']['placa'])): ?>
+                            <span class="text-muted ms-2">
+                                <?php echo htmlspecialchars($info_caminhao['caminhao']['placa']); ?> ·
+                                <?php echo htmlspecialchars($info_caminhao['caminhao']['motorista']); ?> ·
+                                <?php echo htmlspecialchars($info_caminhao['caminhao']['data_expedicao']); ?>
+                            </span>
+                            <?php endif; ?>
+                            <?php if ($info_caminhao['caminhao']['status'] === 'aberto' && empty($info_caminhao['caminhao']['placa'])): ?>
+                            <a href="upload_xml.php?caminhao_id=<?php echo (int)$lote['caminhao_id']; ?>" class="btn btn-sm btn-outline-primary ms-2" title="Esqueceu uma nota? Adicione outro XML a este caminhão">
+                                <i class="fas fa-plus"></i> Adicionar Nota
+                            </a>
+                            <a href="preencher_caminhao.php?id=<?php echo (int)$lote['caminhao_id']; ?>" class="btn btn-sm btn-outline-success ms-2" title="Vincula automaticamente as bipagens mais recentes a todas as notas">
+                                <i class="fas fa-wand-magic-sparkles"></i> Preencher Todos
+                            </a>
+                            <?php if ($info_caminhao['todas_completas']): ?>
+                            <a href="confirmar_caminhao.php?id=<?php echo (int)$lote['caminhao_id']; ?>" class="btn btn-sm btn-primary ms-2">
+                                <i class="fas fa-clipboard-check"></i> Confirmar Dados do Caminhão
+                            </a>
+                            <?php else: ?>
+                            <span class="d-inline-block ms-2" title="Complete a bipagem de todas as notas para confirmar o caminhão">
+                                <button type="button" class="btn btn-sm btn-primary" disabled>
+                                    <i class="fas fa-clipboard-check"></i> Confirmar Dados do Caminhão
+                                </button>
+                            </span>
+                            <?php endif; ?>
+                            <?php elseif ($info_caminhao['caminhao']['status'] === 'pronto'): ?>
+                            <a href="confirmar_caminhao.php?id=<?php echo (int)$lote['caminhao_id']; ?>" class="btn btn-sm btn-success ms-2">
+                                <i class="fas fa-flag-checkered"></i> Finalizar Caminhão
+                            </a>
+                            <?php elseif ($info_caminhao['caminhao']['status'] === 'completo' && usuario_e_admin()): ?>
+                            <a href="confirmar_caminhao.php?id=<?php echo (int)$lote['caminhao_id']; ?>" class="btn btn-sm btn-outline-dark ms-2" title="Editar Dados (lote já finalizado - admin)">
+                                <i class="fas fa-user-shield"></i> Editar Dados (Admin)
+                            </a>
+                            <?php endif; ?>
+                            <?php
+                            // Assinatura única por caminhão: uma assinatura do motorista (e uma do
+                            // líder) vale para todas as notas - ver assinar_caminhao() em auth.php.
+                            $status_notas_cam = array_unique(array_column($info_caminhao['lotes'], 'status'));
+                            ?>
+                            <?php if ($status_notas_cam === ['aguardando_assinatura']): ?>
+                            <a href="assinar_lote.php?id=<?php echo (int)$lote['id']; ?>" class="btn btn-sm btn-warning ms-2" title="Uma única assinatura vale para todas as notas do caminhão">
+                                <i class="fas fa-signature"></i> Coletar Assinatura (caminhão)
+                            </a>
+                            <?php elseif ($status_notas_cam === ['assinado']): ?>
+                            <a href="assinar_lote_lider.php?id=<?php echo (int)$lote['id']; ?>" class="btn btn-sm btn-dark ms-2" title="Uma única assinatura finaliza todas as notas do caminhão">
+                                <i class="fas fa-user-check"></i> Assinatura do Líder (caminhão)
+                            </a>
+                            <?php endif; ?>
+                        </td>
+                    </tr>
+                    <?php endif; ?>
+                    <tr class="linha-lote status-<?php echo htmlspecialchars($lote['status']); ?><?php echo $lote['caminhao_id'] !== null ? ' lote-subrow' : ''; ?>">
                         <td>
                             <span class="lote-nome"><i class="fas fa-box"></i> <?php echo htmlspecialchars(titulo_lote($lote)); ?></span>
                             <?php if (titulo_lote($lote) !== $lote['nome']): ?>
@@ -440,6 +709,7 @@ $total_bipagens_livres = (int)$conn->query("SELECT COUNT(*) FROM validacoes WHER
                             <?php endif; ?>
                         </td>
                         <td><span class="badge <?php echo $classe_status; ?>"><?php echo $rotulo_status; ?></span></td>
+                        <td><?php echo dashboard_badges_cliente($clientes_por_lote[$lote['nome']] ?? []); ?></td>
                         <td>
                             <small><?php echo htmlspecialchars($lote['criado_em']); ?><br>
                             <span class="text-muted">por <?php echo htmlspecialchars($lote['usuario']); ?></span></small>
@@ -459,7 +729,7 @@ $total_bipagens_livres = (int)$conn->query("SELECT COUNT(*) FROM validacoes WHER
                                     echo $qtd_completos . '/' . count($progresso_lote);
                                 ?>
                             </a>
-                            <?php elseif ($lote['status'] === 'criado'): ?>
+                            <?php elseif ($lote['status'] === 'criado' && $lote['caminhao_id'] === null): ?>
                             <a href="confirmar_lote.php?id=<?php echo $lote['id']; ?>" class="btn btn-sm btn-primary" title="Confirmar Dados">
                                 <i class="fas fa-clipboard-check"></i>
                             </a>
@@ -467,17 +737,28 @@ $total_bipagens_livres = (int)$conn->query("SELECT COUNT(*) FROM validacoes WHER
                             <a href="confirmar_lote.php?id=<?php echo $lote['id']; ?>" class="btn btn-sm btn-outline-primary" title="Editar Dados">
                                 <i class="fas fa-pen"></i>
                             </a>
+                            <?php if ($lote['caminhao_id'] === null): ?>
                             <a href="assinar_lote.php?id=<?php echo $lote['id']; ?>" class="btn btn-sm btn-warning" title="Coletar Assinatura">
                                 <i class="fas fa-signature"></i>
+                            </a>
+                            <?php endif; ?>
+                            <?php elseif ($lote['status'] === 'assinado' && $lote['caminhao_id'] === null): ?>
+                            <a href="assinar_lote_lider.php?id=<?php echo $lote['id']; ?>" class="btn btn-sm btn-dark" title="Assinatura do Líder">
+                                <i class="fas fa-user-check"></i>
+                            </a>
+                            <?php endif; ?>
+                            <?php if (in_array($lote['status'], ['assinado', 'finalizado'], true) && $lote['caminhao_id'] === null && usuario_e_admin()): ?>
+                            <a href="confirmar_lote.php?id=<?php echo $lote['id']; ?>" class="btn btn-sm btn-outline-dark" title="Editar Dados (lote já assinado/finalizado - admin)">
+                                <i class="fas fa-user-shield"></i>
                             </a>
                             <?php endif; ?>
                             <button class="btn btn-sm btn-outline-primary" data-bs-toggle="modal" data-bs-target="#modalLote<?php echo $lote['id']; ?>" title="Ver Detalhes">
                                 <i class="fas fa-eye"></i>
                             </button>
                             <?php
-                            // Exclusão só para lotes não concluídos (não assinados) - o admin
+                            // Exclusão só para lotes não concluídos (não finalizados) - o admin
                             // pode excluir qualquer um, os demais só os que eles mesmos criaram.
-                            $pode_excluir = $lote['status'] !== 'assinado' && (usuario_e_admin() || $lote['usuario'] === usuario_logado());
+                            $pode_excluir = $lote['status'] !== 'finalizado' && (usuario_e_admin() || $lote['usuario'] === usuario_logado());
                             if ($pode_excluir):
                             ?>
                             <button type="button" class="btn btn-sm btn-outline-danger" title="Excluir Lote"
@@ -504,6 +785,7 @@ $total_bipagens_livres = (int)$conn->query("SELECT COUNT(*) FROM validacoes WHER
                             <small class="text-muted">(<?php echo htmlspecialchars($lote['nome']); ?>)</small>
                             <?php endif; ?>
                             <span class="badge <?php echo $classe_status; ?>"><?php echo $rotulo_status; ?></span>
+                            <?php echo dashboard_badges_cliente($clientes_por_lote[$lote['nome']] ?? []); ?>
                         </h5>
                         <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
                     </div>
@@ -543,13 +825,24 @@ $total_bipagens_livres = (int)$conn->query("SELECT COUNT(*) FROM validacoes WHER
                         <?php endif; ?>
 
                         <div class="row mb-3">
-                            <?php if ($lote['status'] === 'assinado'): ?>
+                            <?php if (in_array($lote['status'], ['assinado', 'finalizado'], true)): ?>
                             <div class="col-md-4">
-                                <dt class="text-uppercase text-muted" style="font-size:0.75rem;">Assinatura de <?php echo htmlspecialchars($lote['assinatura_nome']); ?></dt>
+                                <dt class="text-uppercase text-muted" style="font-size:0.75rem;">Assinatura de <?php echo htmlspecialchars($lote['assinatura_nome']); ?> (motorista)</dt>
                                 <img src="<?php echo htmlspecialchars($lote['assinatura_imagem']); ?>" class="assinatura-preview" alt="Assinatura do motorista">
                             </div>
                             <?php endif; ?>
-                            <div class="col-md-<?php echo $lote['status'] === 'assinado' ? '8' : '12'; ?>">
+                            <?php if ($lote['status'] === 'finalizado'): ?>
+                            <div class="col-md-4">
+                                <dt class="text-uppercase text-muted" style="font-size:0.75rem;">Assinatura de <?php echo htmlspecialchars($lote['finalizado_por']); ?> (líder)</dt>
+                                <img src="<?php echo htmlspecialchars($lote['lider_assinatura_imagem']); ?>" class="assinatura-preview" alt="Assinatura do líder">
+                            </div>
+                            <?php endif; ?>
+                            <?php
+                                $col_timeline = '12';
+                                if ($lote['status'] === 'assinado') { $col_timeline = '8'; }
+                                elseif ($lote['status'] === 'finalizado') { $col_timeline = '4'; }
+                            ?>
+                            <div class="col-md-<?php echo $col_timeline; ?>">
                                 <dt class="text-uppercase text-muted mb-2" style="font-size:0.75rem;">Linha do Tempo</dt>
                                 <ul class="linha-tempo">
                                     <?php foreach ($movs_por_lote[$lote['id']] as $mov): ?>
@@ -565,7 +858,7 @@ $total_bipagens_livres = (int)$conn->query("SELECT COUNT(*) FROM validacoes WHER
 
                         <div class="d-flex justify-content-between align-items-center mb-2">
                             <dt class="text-uppercase text-muted mb-0" style="font-size:0.75rem;">Bipagens do Lote</dt>
-                            <?php if ($lote['status'] !== 'assinado'): ?>
+                            <?php if ($lote['status'] !== 'finalizado' || usuario_e_admin()): ?>
                             <a href="lote_bipagens.php?id=<?php echo $lote['id']; ?>" class="btn btn-sm btn-outline-primary">
                                 <i class="fas fa-pen-to-square"></i> Adicionar / Remover Bipagens
                             </a>
@@ -576,6 +869,7 @@ $total_bipagens_livres = (int)$conn->query("SELECT COUNT(*) FROM validacoes WHER
                                 <thead>
                                     <tr>
                                         <th>ID</th>
+                                        <th>Cliente</th>
                                         <th>Part Number Produção</th>
                                         <th>Part Number Expedição</th>
                                         <th>Resultado</th>
@@ -586,8 +880,20 @@ $total_bipagens_livres = (int)$conn->query("SELECT COUNT(*) FROM validacoes WHER
                                 </thead>
                                 <tbody>
                                     <?php foreach ($itens_por_lote[$lote['id']] as $item): ?>
-                                    <tr>
+                                    <?php
+                                    $cli_item = cliente_da_bipagem($item['part_number1'], $item['part_number2']);
+                                    $clientes_lote_atual = $clientes_por_lote[$lote['nome']] ?? [];
+                                    $item_destoa = $cli_item !== null && dashboard_lote_e_misto($clientes_lote_atual);
+                                    ?>
+                                    <tr<?php echo $item_destoa ? ' class="table-warning"' : ''; ?>>
                                         <td><?php echo (int)$item['id']; ?></td>
+                                        <td>
+                                            <?php if ($cli_item !== null): ?>
+                                            <span class="badge <?php echo dashboard_cor_cliente($cli_item); ?>"><?php echo htmlspecialchars($cli_item); ?></span>
+                                            <?php else: ?>
+                                            <span class="text-muted">—</span>
+                                            <?php endif; ?>
+                                        </td>
                                         <td><span class="badge bg-dark"><?php echo htmlspecialchars($item['part_number1']); ?></span></td>
                                         <td><span class="badge bg-secondary"><?php echo htmlspecialchars($item['part_number2']); ?></span></td>
                                         <td>
@@ -605,6 +911,37 @@ $total_bipagens_livres = (int)$conn->query("SELECT COUNT(*) FROM validacoes WHER
                                 </tbody>
                             </table>
                         </div>
+                    </div>
+                    <?php
+                    // Botão de ação duplicado aqui no rodapé do modal para melhorar o
+                    // fluxo do operador: assim ele segue direto para confirmar os dados
+                    // sem precisar fechar o modal e procurar o botão na linha da tabela.
+                    ?>
+                    <div class="modal-footer">
+                        <?php if ($lote['status'] === 'criado' && $lote['caminhao_id'] === null): ?>
+                        <a href="confirmar_lote.php?id=<?php echo $lote['id']; ?>" class="btn btn-primary">
+                            <i class="fas fa-clipboard-check"></i> Confirmar Dados
+                        </a>
+                        <?php elseif ($lote['status'] === 'aguardando_assinatura'): ?>
+                        <a href="confirmar_lote.php?id=<?php echo $lote['id']; ?>" class="btn btn-outline-primary">
+                            <i class="fas fa-pen"></i> Editar Dados
+                        </a>
+                        <?php if ($lote['caminhao_id'] === null): ?>
+                        <a href="assinar_lote.php?id=<?php echo $lote['id']; ?>" class="btn btn-warning">
+                            <i class="fas fa-signature"></i> Coletar Assinatura
+                        </a>
+                        <?php endif; ?>
+                        <?php elseif ($lote['status'] === 'assinado' && $lote['caminhao_id'] === null): ?>
+                        <a href="assinar_lote_lider.php?id=<?php echo $lote['id']; ?>" class="btn btn-dark">
+                            <i class="fas fa-user-check"></i> Assinatura do Líder
+                        </a>
+                        <?php endif; ?>
+                        <?php if (in_array($lote['status'], ['assinado', 'finalizado'], true) && $lote['caminhao_id'] === null && usuario_e_admin()): ?>
+                        <a href="confirmar_lote.php?id=<?php echo $lote['id']; ?>" class="btn btn-outline-dark">
+                            <i class="fas fa-user-shield"></i> Editar Dados (Admin)
+                        </a>
+                        <?php endif; ?>
+                        <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">Fechar</button>
                     </div>
                 </div>
             </div>

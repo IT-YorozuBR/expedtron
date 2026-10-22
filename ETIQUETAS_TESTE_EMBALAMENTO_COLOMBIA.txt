@@ -1,0 +1,52 @@
+ETIQUETAS DE TESTE - Embalamento Colômbia (embalamento_colombia/Expedicao.php)
+==============================================================================
+
+Seriais 8M0085xxx (nunca usados no banco). Cada etiqueta de produção só libera 1 vez;
+a duplicidade é provocada bipando a MESMA etiqueta de novo.
+
+------------------------------------------------------------------------
+TESTE A - Colômbia, fluxo normal (sem duplicidade)  -> CARGA LIBERADA
+------------------------------------------------------------------------
+Produção:  B81758258276R8M0085001
+Expedição: EXP-CAIXA-54401V206AY-LOTEA
+
+------------------------------------------------------------------------
+TESTE B - Colômbia DUPLICADA -> modal no meio da tela (Cancelar / Aceitar)
+------------------------------------------------------------------------
+Faça o TESTE A primeiro. Depois bipe de novo a mesma produção:
+Produção:  B81758258276R8M0085001
+  -> modal "ETIQUETA DUPLICADA - CONFIRMAR LEITURA"
+  B1) Cancelar: volta ao início; em Leituras aparece uma linha DUPLICADO.
+  B2) Aceitar: segue para o passo 2; bipe a expedição:
+      Expedição: EXP-CAIXA-54401V206AY-LOTEA
+      -> CARGA LIBERADA, com selo "Dup. confirmada" em Leituras / Criar Lote
+         (essa leitura pode ser incluída num lote normalmente).
+
+------------------------------------------------------------------------
+TESTE C - Segunda peça Colômbia (outro PN), também com duplicidade
+------------------------------------------------------------------------
+Produção:  B81510210646R8M0085002   Expedição: EXP-CAIXA-54401U610AY-LOTEA
+Repita a mesma produção para provocar o modal:
+Produção:  B81510210646R8M0085002
+
+------------------------------------------------------------------------
+TESTE D - Etiqueta Yorozu (AY) como produção, expedição traz Renault
+------------------------------------------------------------------------
+Produção:  B6A54401U611AY8M0085003   Expedição: EXP-CAIXA-544145529R-LOTEA
+Repita a produção -> deve abrir o modal (PN AY está no mapa Colômbia).
+
+------------------------------------------------------------------------
+TESTE E - NÃO-Colômbia duplicada -> bloqueia direto, SEM modal
+------------------------------------------------------------------------
+Use um PN que não está no mapa Colômbia (ver ETIQUETAS_TESTE_544015RA0A.txt ou
+ETIQUETAS_TESTE.txt), bipe a produção + expedição e depois a mesma produção de novo:
+  -> aviso "Esta etiqueta de produção já foi bipada e liberada anteriormente."
+
+------------------------------------------------------------------------
+TESTE F - Mais de 32 caracteres (continua bloqueando, mesmo Colômbia)
+------------------------------------------------------------------------
+Produção:  B81758258276R8M0085004B81758258276R8M0085005
+  -> aviso "fora do padrão", sem modal.
+
+Para limpar depois do teste: DELETE FROM validacoes WHERE etiqueta_producao LIKE '%8M0085%'
+OR etiqueta_producao_duplicada LIKE '%8M0085%'; (apagar antes o lote, se criou um).

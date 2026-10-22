@@ -134,7 +134,30 @@ $etapa = 'upload';
 $grupos = [];
 $itens_json_para_reenvio = null;
 
-if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'preview') {
+// Modo "adicionar nota a um caminhão existente" (botão no dashboard): os novos
+// lotes entram nesse caminhão em vez de criar outro.
+$caminhao_alvo_id = (int)($_POST['caminhao_id'] ?? $_GET['caminhao_id'] ?? 0);
+if ($caminhao_alvo_id > 0) {
+    $ok_caminhao = caminhao_aceita_nova_nota($caminhao_alvo_id);
+    if ($ok_caminhao !== true) {
+        $_SESSION['aviso'] = $ok_caminhao;
+        header('Location: dashboard.php');
+        exit;
+    }
+}
+
+$acao_post = $_POST['action'] ?? '';
+$pre_selecionados = [];
+$itens_existentes = [];
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && $acao_post === 'adicionar_arquivos') {
+    // Já na tela de preview: soma novos XMLs à lista atual (que pode ter tido
+    // notas removidas no navegador), mantendo as marcações feitas.
+    $itens_existentes = json_decode($_POST['itens_json'] ?? '[]', true);
+    $itens_existentes = is_array($itens_existentes) ? $itens_existentes : [];
+    $pre_selecionados = is_array($_POST['grupos_selecionados'] ?? null) ? $_POST['grupos_selecionados'] : [];
+}
+
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && in_array($acao_post, ['preview', 'adicionar_arquivos'], true)) {
     $arquivos = $_FILES['arquivos_xml'] ?? null;
     $nomes = $arquivos['name'] ?? [];
     $nomes = is_array($nomes) ? array_filter($nomes, function ($n) { return $n !== ''; }) : [];
@@ -174,11 +197,32 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'previ
         if (empty($todos_itens)) {
             $erro = "Nenhum XML válido foi lido" . (!empty($avisos) ? " (" . implode(' ', $avisos) . ")" : ".");
         } else {
+            if (!empty($itens_existentes)) {
+                // Nota que já está na lista não entra de novo.
+                $notas_existentes = array_unique(array_column($itens_existentes, 'delivery_note_no'));
+                $novos = [];
+                foreach ($todos_itens as $it) {
+                    if (in_array($it['delivery_note_no'], $notas_existentes, true)) {
+                        $avisos['dup' . $it['delivery_note_no']] = "NF-e " . $it['delivery_note_no'] . " já estava na lista e não foi adicionada de novo.";
+                        continue;
+                    }
+                    $novos[] = $it;
+                }
+                $todos_itens = array_merge($itens_existentes, $novos);
+            }
             $grupos = nfe_agrupar_por_nota($todos_itens);
             $etapa = 'preview';
             $itens_json_para_reenvio = json_encode($todos_itens);
             log_message('info', "Usuário '" . usuario_logado() . "' fez upload de " . count($nomes) . " XML(s) de NF-e (" . count($todos_itens) . " item(ns), " . count($grupos) . " nota(s))");
         }
+    }
+
+    // Falhou ao adicionar (nenhum arquivo/XML válido): continua na tela de
+    // preview com o que já havia, em vez de voltar ao início.
+    if ($etapa === 'upload' && !empty($itens_existentes)) {
+        $grupos = nfe_agrupar_por_nota($itens_existentes);
+        $etapa = 'preview';
+        $itens_json_para_reenvio = json_encode($itens_existentes);
     }
 } elseif ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'criar') {
     $itens_todos = json_decode($_POST['itens_json'] ?? '[]', true);
@@ -197,6 +241,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'previ
         // duas notas dentro de um mesmo lote.
         $lotes_criados = [];
         $erros_criacao = [];
+
+        // Todas as notas selecionadas nesta mesma requisição vieram juntas no
+        // mesmo upload - ou seja, é a mesma carga física chegando num único
+        // caminhão. Agrupa os lotes que serão criados abaixo sob um caminhão
+        // comum (ver FLUXO_LOTES.md / criar_caminhao() em auth.php),
+        // preparação para a futura liberação automática da catraca quando
+        // todas as notas do caminhão estiverem finalizadas.
+        $caminhao_id = $caminhao_alvo_id > 0 ? $caminhao_alvo_id : criar_caminhao(usuario_logado());
 
         foreach ($grupos_selecionados as $chave_grupo) {
             $itens_do_grupo = array_values(array_filter($itens_todos, function ($item) use ($chave_grupo) {
@@ -222,7 +274,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'previ
             $prefixo_titulo = $janela_grupo !== '' ? $janela_grupo : ('NF-e ' . $chave_grupo);
             $titulo_lote_novo = $prefixo_titulo . ' · ' . implode(', ', $pns_distintos_grupo);
 
-            $resultado = criar_lote_a_partir_de_itens_esperados($itens_do_grupo, usuario_logado(), $titulo_lote_novo);
+            $resultado = criar_lote_a_partir_de_itens_esperados($itens_do_grupo, usuario_logado(), $titulo_lote_novo, $caminhao_id);
 
             if (is_array($resultado)) {
                 $lotes_criados[] = $resultado['nome'];
@@ -233,19 +285,24 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'previ
 
         if (!empty($lotes_criados)) {
             $mensagem = count($lotes_criados) === 1
-                ? "Lote <strong>" . htmlspecialchars($lotes_criados[0]) . "</strong> criado a partir de NF-e."
-                : "Lotes criados a partir de NF-e (1 lote por nota): <strong>" . implode('</strong>, <strong>', array_map('htmlspecialchars', $lotes_criados)) . "</strong>.";
-            $mensagem .= " Agora é só bipar as peças e vincular a cada lote.";
+                ? "Lote <strong>" . htmlspecialchars($lotes_criados[0]) . "</strong> criado a partir de NF-e." . ($caminhao_alvo_id > 0 ? " (adicionado ao caminhão #$caminhao_id)" : "")
+                : "Lotes criados a partir de NF-e (1 lote por nota, agrupados no caminhão #$caminhao_id): <strong>" . implode('</strong>, <strong>', array_map('htmlspecialchars', $lotes_criados)) . "</strong>.";
+            $mensagem .= "";
             if (!empty($erros_criacao)) {
                 $mensagem .= "<br>Não foi possível criar lote para: " . htmlspecialchars(implode(' | ', $erros_criacao));
             }
             $_SESSION['sucesso'] = $mensagem;
+            // Após criar os lotes, abre o dashboard (a confirmação de
+            // placa/motorista/data do caminhão continua disponível por lá).
             header('Location: dashboard.php');
             exit;
         }
 
         $erro = !empty($erros_criacao) ? implode(' | ', $erros_criacao) : "Não foi possível criar nenhum lote.";
         // Mantém a tela de preview com os grupos, para o usuário corrigir a seleção sem subir os arquivos de novo.
+        // Nenhuma nota virou lote - o caminhão criado acima ficou órfão (sem
+        // lotes), inofensivo (mesmo tratamento de "falha, tenta de novo" que
+        // já existia por nota antes desta feature), então é só descartado aqui.
         $grupos = nfe_agrupar_por_nota($itens_todos);
         $etapa = 'preview';
         $itens_json_para_reenvio = json_encode($itens_todos);
@@ -308,7 +365,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'previ
     <div class="header">
         <div class="container d-flex justify-content-between align-items-center">
             <div>
-                <h1 class="h3 mb-0"><i class="fas fa-file-code"></i> Importar NF-e (XML)</h1>
+                <h1 class="h3 mb-0"><i class="fas fa-file-code"></i> Importar NF-e (XML)<?php echo $caminhao_alvo_id > 0 ? ' — adicionar ao caminhão #' . $caminhao_alvo_id : ''; ?></h1>
                 <div style="color:#bdc3c7;">Logado como: <?php echo htmlspecialchars(usuario_logado()); ?></div>
             </div>
             <div>
@@ -353,6 +410,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'previ
                 </p>
                 <form method="POST" action="" enctype="multipart/form-data">
                     <input type="hidden" name="action" value="preview">
+                    <?php if ($caminhao_alvo_id > 0): ?><input type="hidden" name="caminhao_id" value="<?php echo $caminhao_alvo_id; ?>"><?php endif; ?>
                     <div class="mb-3">
                         <input type="file" name="arquivos_xml[]" class="form-control form-control-lg" accept=".xml" multiple required>
                         <div class="form-text">Pode selecionar vários arquivos de uma vez (um XML = uma nota fiscal).</div>
@@ -366,6 +424,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'previ
         <?php else: ?>
         <form method="POST" action="" id="formCriarLoteNfe">
             <input type="hidden" name="action" value="criar">
+            <?php if ($caminhao_alvo_id > 0): ?><input type="hidden" name="caminhao_id" value="<?php echo $caminhao_alvo_id; ?>"><?php endif; ?>
             <input type="hidden" name="itens_json" value="<?php echo htmlspecialchars($itens_json_para_reenvio); ?>">
 
             <div class="card mb-3">
@@ -382,6 +441,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'previ
                         depois, subindo os arquivos de novo.
                     </p>
 
+                    <div class="form-check mb-2">
+                        <input type="checkbox" class="form-check-input" id="chkMarcarTodos">
+                        <label class="form-check-label fw-bold" for="chkMarcarTodos" style="cursor:pointer;">Marcar todos</label>
+                    </div>
+
                     <?php foreach ($grupos as $chave_grupo => $itens_grupo): ?>
                     <?php
                         $total_qtd = array_sum(array_column($itens_grupo, 'quantidade'));
@@ -394,7 +458,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'previ
                     <div class="grupo-card">
                         <div class="grupo-card-header">
                             <input type="checkbox" class="form-check-input chk-grupo" name="grupos_selecionados[]"
-                                   value="<?php echo htmlspecialchars($chave_grupo); ?>" id="<?php echo $slug_grupo; ?>-chk">
+                                   value="<?php echo htmlspecialchars($chave_grupo); ?>" id="<?php echo $slug_grupo; ?>-chk"<?php echo in_array((string)$chave_grupo, $pre_selecionados, true) ? ' checked' : ''; ?>>
                             <label class="form-check-label fw-bold flex-grow-1" for="<?php echo $slug_grupo; ?>-chk" style="cursor:pointer;">
                                 <i class="fas fa-file-invoice"></i> NF-e <?php echo htmlspecialchars($chave_grupo); ?>
                                 <?php if ($janela_preview !== ''): ?>
@@ -406,6 +470,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'previ
                             <a href="#<?php echo $slug_grupo; ?>" data-bs-toggle="collapse" class="btn btn-sm btn-outline-secondary">
                                 <i class="fas fa-eye"></i> Ver itens
                             </a>
+                            <button type="button" class="btn btn-sm btn-outline-danger btn-remover-grupo"
+                                    data-nota="<?php echo htmlspecialchars($chave_grupo); ?>" title="Remover esta nota da lista">
+                                <i class="fas fa-trash"></i> Remover
+                            </button>
                         </div>
                         <div class="collapse" id="<?php echo $slug_grupo; ?>">
                             <div class="table-responsive">
@@ -436,8 +504,23 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'previ
                 </div>
             </div>
         </form>
+        <div class="card mb-3">
+            <div class="card-header fw-bold"><i class="fas fa-plus"></i> Adicionar mais arquivo(s) XML</div>
+            <div class="card-body">
+                <form method="POST" action="" enctype="multipart/form-data" id="formAdicionarXml">
+                    <input type="hidden" name="action" value="adicionar_arquivos">
+                    <?php if ($caminhao_alvo_id > 0): ?><input type="hidden" name="caminhao_id" value="<?php echo $caminhao_alvo_id; ?>"><?php endif; ?>
+                    <input type="hidden" name="itens_json" id="itensJsonAdicionar" value="">
+                    <div class="input-group">
+                        <input type="file" name="arquivos_xml[]" class="form-control" accept=".xml" multiple required>
+                        <button type="submit" class="btn btn-outline-primary"><i class="fas fa-plus"></i> Adicionar à lista</button>
+                    </div>
+                    <div class="form-text">As notas já na lista e as marcações são mantidas.</div>
+                </form>
+            </div>
+        </div>
         <div>
-            <a href="upload_xml.php" class="btn btn-outline-secondary"><i class="fas fa-rotate-left"></i> Subir outro(s) arquivo(s)</a>
+            <a href="upload_xml.php<?php echo $caminhao_alvo_id > 0 ? '?caminhao_id=' . $caminhao_alvo_id : ''; ?>" class="btn btn-outline-secondary"><i class="fas fa-rotate-left"></i> Recomeçar</a>
         </div>
         <?php endif; ?>
     </div>
@@ -451,10 +534,50 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'previ
             if (!btnCriarLote) return;
             const marcados = document.querySelectorAll('.chk-grupo:checked').length;
             btnCriarLote.disabled = marcados === 0;
+            const todos = document.querySelectorAll('.chk-grupo').length;
+            const chkTodos = document.getElementById('chkMarcarTodos');
+            if (chkTodos) {
+                chkTodos.checked = todos > 0 && marcados === todos;
+                chkTodos.indeterminate = marcados > 0 && marcados < todos;
+            }
         }
 
         checkboxesGrupo.forEach(chk => chk.addEventListener('change', atualizarBotao));
+        const chkMarcarTodos = document.getElementById('chkMarcarTodos');
+        if (chkMarcarTodos) {
+            chkMarcarTodos.addEventListener('change', () => {
+                document.querySelectorAll('.chk-grupo').forEach(c => c.checked = chkMarcarTodos.checked);
+                atualizarBotao();
+            });
+        }
         atualizarBotao();
+
+        // Remover nota da lista (só no navegador): tira o card e os itens dela
+        // do JSON que vai no envio.
+        const inputItens = document.querySelector('#formCriarLoteNfe input[name="itens_json"]');
+        function chaveNota(it) { return it.delivery_note_no !== '' ? it.delivery_note_no : '(sem número de nota)'; }
+        document.querySelectorAll('.btn-remover-grupo').forEach(btn => {
+            btn.addEventListener('click', () => {
+                const nota = btn.dataset.nota;
+                const itens = JSON.parse(inputItens.value).filter(it => chaveNota(it) !== nota);
+                inputItens.value = JSON.stringify(itens);
+                btn.closest('.grupo-card').remove();
+                atualizarBotao();
+            });
+        });
+
+        // Ao adicionar mais arquivos, leva a lista atual e as marcações.
+        const formAdd = document.getElementById('formAdicionarXml');
+        if (formAdd) {
+            formAdd.addEventListener('submit', () => {
+                document.getElementById('itensJsonAdicionar').value = inputItens.value;
+                document.querySelectorAll('.chk-grupo:checked').forEach(chk => {
+                    const h = document.createElement('input');
+                    h.type = 'hidden'; h.name = 'grupos_selecionados[]'; h.value = chk.value;
+                    formAdd.appendChild(h);
+                });
+            });
+        }
     </script>
 </body>
 </html>

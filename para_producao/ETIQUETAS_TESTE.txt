@@ -1,0 +1,75 @@
+ETIQUETAS DE TESTE - proteção contra reler a mesma etiqueta (etiqueta dupla)
+==============================================================================
+
+Objetivo: confirmar que peças DIFERENTES do mesmo part number podem ser
+liberadas normalmente, mesmo depois de já ter liberado uma peça anterior
+(esse era o bug: a partir da 2ª peça, o sistema bloqueava dizendo "já foi
+bipada", mesmo a etiqueta sendo fisicamente diferente).
+
+------------------------------------------------------------------------
+PASSO 0 - Cadastro (fazer uma vez)
+------------------------------------------------------------------------
+Acesse "Part Numbers Etiqueta Dupla" (menu Sistema, como líder/admin) e
+cadastre o part number de teste:
+
+    TESTE99901
+
+------------------------------------------------------------------------
+PASSO 1 - PEÇA 1 (etiqueta de produção lida 2x, código A)
+------------------------------------------------------------------------
+Etiqueta de produção (ler DUAS vezes, uma de cada vez, com "Confirmar
+Leitura" + "Buscar e Validar" entre elas):
+
+    B81TESTE99901M112M0011111111
+
+Etiqueta de expedição (usar depois de cada leitura da etiqueta de produção):
+
+    EXP-CAIXA-TESTE99901-LOTEA
+
+Resultado esperado: 1ª leitura libera a peça. 2ª leitura da MESMA etiqueta
+é aceita normalmente (mescla como 2ª etiqueta física da mesma peça) - não
+deve aparecer nenhum aviso de duplicidade.
+
+------------------------------------------------------------------------
+PASSO 2 - PEÇA 2 (etiqueta DIFERENTE da peça 1, código B)
+------------------------------------------------------------------------
+Etiqueta de produção (ler DUAS vezes):
+
+    B81TESTE99901M112M0022222222
+
+Etiqueta de expedição:
+
+    EXP-CAIXA-TESTE99901-LOTEB
+
+Resultado esperado (ESTE É O TESTE PRINCIPAL): a 1ª leitura desta etiqueta
+deve ser aceita SEM nenhum aviso de "já foi bipada" ou "3ª etiqueta" -
+mesmo o part number sendo o mesmo da peça 1. Antes da correção, isso
+ficava bloqueado permanentemente depois da 1ª peça.
+
+------------------------------------------------------------------------
+PASSO 3 - PEÇA 3 (etiqueta DIFERENTE, código C) - reforça o teste acima
+------------------------------------------------------------------------
+Etiqueta de produção (ler DUAS vezes):
+
+    B81TESTE99901M112M0033333333
+
+Etiqueta de expedição:
+
+    EXP-CAIXA-TESTE99901-LOTEC
+
+Resultado esperado: igual ao Passo 2 - liberada normalmente.
+
+------------------------------------------------------------------------
+PASSO 4 - Confirma que a proteção original continua funcionando
+------------------------------------------------------------------------
+Tente ler de novo a etiqueta de produção da PEÇA 1 (já usada 2x):
+
+    B81TESTE99901M112M0011111111
+
+Resultado esperado: aviso "Esta etiqueta de produção já foi bipada e
+liberada anteriormente. Não é permitido ler a mesma etiqueta duas vezes."
+
+==============================================================================
+Depois de testar, os registros ficam no Histórico de Validações
+(part number TESTE99901) - pode apagar/ignorar, são só dados de teste.
+Este arquivo (ETIQUETAS_TESTE.txt) pode ser apagado quando terminar.

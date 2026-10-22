@@ -176,8 +176,31 @@ function eh_codigo_equivalencia_exato($etiqueta) {
     return array_key_exists($codigo, $mapa_equivalencia) ? $codigo : false;
 }
 
+// ===== ETIQUETA DE TERCEIROS (fabricante que só passa pela empresa) =====
+// Formato com campos separados por "|", ex:
+//   |552867LR0B|100.00|L19063|SEQ:242423|1|000038
+// Só os Part Numbers abaixo são aceitos neste formato. O código completo
+// (com o SEQ) é único por peça, então serve para a checagem de duplicidade.
+const PARTNUMBERS_ETIQUETA_TERCEIROS = ['552867LR0B', '552877LR0B'];
+
+// Retorna o Part Number se a etiqueta (já em maiúsculas, sem espaços) está no
+// formato de terceiros e o PN é um dos permitidos; senão false. O "|" inicial
+// é opcional (alguns coletores o descartam).
+function extrair_part_number_etiqueta_terceiros($etiqueta) {
+    $pns = implode('|', PARTNUMBERS_ETIQUETA_TERCEIROS);
+    if (preg_match('/^\|?(' . $pns . ')\|[0-9.,]+\|[A-Z0-9]+\|SEQ:[0-9]+\|[0-9]+\|[0-9]+\|?$/', $etiqueta, $m)) {
+        return $m[1];
+    }
+    return false;
+}
+
 // ===== FUNÇÕES AUXILIARES =====
 function extrair_part_number_etiqueta_producao($etiqueta) {
+    $pn_terceiros = extrair_part_number_etiqueta_terceiros($etiqueta);
+    if ($pn_terceiros !== false) {
+        return $pn_terceiros;
+    }
+
     // Etiquetas longas seguem layout fixo: o Part Number começa na posição 3.
     // O comprimento varia por fabricante: Yorozu tem 11 caracteres e termina
     // em "AY"; Renault tem 10 caracteres e termina em "R". Detecta pelo
@@ -201,6 +224,28 @@ function extrair_part_number_etiqueta_producao($etiqueta) {
         return $codigo_equivalente_exato;
     }
     return false;
+}
+
+// Verifica se o valor bipado no campo da etiqueta de PRODUÇÃO está fora do
+// formato esperado - o sinal mais comum de que o coletor mandou DUAS leituras
+// no mesmo bipe (etiquetas concatenadas sem separador), ou de que foi bipado
+// algo que não é etiqueta de produção (código de expedição, URL, número solto).
+//
+// Padrão observado em ~3.800 leituras válidas do histórico: toda etiqueta de
+// produção legítima tem no máximo 30 caracteres. Qualquer coisa mais longa é
+// quase sempre duas leituras grudadas no mesmo bipe. A checagem é SÓ por
+// comprimento - as verificações antigas de "quantos números de série" e
+// "termina em número de série" foram removidas.
+//
+// Retorna null se está no padrão, ou uma string curta com o motivo se não está.
+// NÃO se aplica a códigos curtos de equivalência (Colômbia, < 13 caracteres),
+// que por definição são só o Part Number, sem número de série - o chamador já
+// pula esta checagem nesse caso.
+function etiqueta_producao_fora_do_padrao($etiqueta) {
+    if (strlen($etiqueta) > 32) {
+        return "comprimento " . strlen($etiqueta) . " (máximo legítimo observado: 30)";
+    }
+    return null;
 }
 
 function validar_part_number_etiqueta_expedicao($codigo_expedicao, $part_number_esperado) {
@@ -297,7 +342,7 @@ function mostrar_modal_sucesso($mensagem) {
 // lote a que pertencem) e "Lotes" (resumo de cada lote criado). Retorna
 // diretamente o arquivo para download e encerra a execução.
 function gerar_relatorio_exportacao($conn) {
-    $stmt = $conn->query("SELECT * FROM validacoes ORDER BY id DESC");
+    $stmt = $conn->query("SELECT v.*, l.numero_nota AS numero_nota, l.data_expedicao AS data_expedicao, l.assinado_em AS assinado_em FROM validacoes v LEFT JOIN lotes l ON l.nome = v.lote_nome ORDER BY v.id DESC");
     $validacoes = $stmt->fetchAll(PDO::FETCH_ASSOC);
 
     if (empty($validacoes)) {
@@ -306,7 +351,7 @@ function gerar_relatorio_exportacao($conn) {
     }
 
     $linhas_validacoes = [
-        ['ID', 'Part Number Produção', 'Part Number Expedição', 'Resultado', 'Data', 'Hora', 'Usuário', 'Código Expedição', 'Lote', 'Descrição (Parts Yorozu)', 'Cliente (Parts Yorozu)']
+        ['ID', 'Part Number Produção', 'Part Number Expedição', 'Resultado', 'Data', 'Hora', 'Usuário', 'Código Expedição', 'Lote', 'Nº da Nota', 'Dia da Expedição', 'Horário da Expedição', 'Descrição (Parts Yorozu)', 'Cliente (Parts Yorozu)']
     ];
     foreach ($validacoes as $v) {
         $identificacao = identificar_part_number_yorozu($v['part_number1'], $v['part_number2']);
@@ -321,6 +366,9 @@ function gerar_relatorio_exportacao($conn) {
             (string)$v['usuario'],
             (string)$v['codigo_expedicao'],
             $v['lote_nome'] !== null ? (string)$v['lote_nome'] : '-',
+            ($v['numero_nota'] ?? '') !== '' ? (string)$v['numero_nota'] : '-',
+            ($v['data_expedicao'] ?? '') !== '' ? (string)$v['data_expedicao'] : '-',
+            !empty($v['assinado_em']) ? substr((string)$v['assinado_em'], 11, 8) : '-',
             $identificacao['descricao'] ?? '-',
             $identificacao['cliente'] ?? '-',
         ];
@@ -339,7 +387,7 @@ function gerar_relatorio_exportacao($conn) {
 
     $linhas_lotes = [
         ['Nome do Lote', 'Status', 'Criado em', 'Usuário Responsável', 'Qtd. Bipagens', 'Liberados', 'Rejeitados',
-         'Placa', 'Motorista', 'Data de Expedição', 'Volume', 'Assinado', 'Assinado em']
+         'Placa', 'Motorista', 'Data de Expedição', 'Horário da Expedição', 'Nº da Nota', 'Volume', 'Assinado', 'Assinado em', 'Finalizado', 'Finalizado em']
     ];
     foreach ($lotes as $l) {
         $linhas_lotes[] = [
@@ -353,9 +401,15 @@ function gerar_relatorio_exportacao($conn) {
             $l['placa'] !== null ? (string)$l['placa'] : '-',
             $l['motorista'] !== null ? (string)$l['motorista'] : '-',
             $l['data_expedicao'] !== null ? (string)$l['data_expedicao'] : '-',
+            !empty($l['assinado_em']) ? substr((string)$l['assinado_em'], 11, 8) : '-',
+            ($l['numero_nota'] ?? '') !== '' ? (string)$l['numero_nota'] : '-',
             $l['volume'] !== null ? (string)$l['volume'] : '-',
-            $l['status'] === 'assinado' ? 'Sim' : 'Não',
+            // 'finalizado' já passou por 'assinado' antes (assinatura do
+            // motorista) - também conta como "Sim" aqui.
+            in_array($l['status'], ['assinado', 'finalizado'], true) ? 'Sim' : 'Não',
             $l['assinado_em'] !== null ? (string)$l['assinado_em'] : '-',
+            $l['status'] === 'finalizado' ? 'Sim' : 'Não',
+            $l['finalizado_em'] !== null ? (string)$l['finalizado_em'] : '-',
         ];
     }
 
@@ -422,6 +476,37 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $eh_codigo_curto_sem_serial = strlen($etiqueta) < 13;
             $eh_dupla = partnumber_tem_etiqueta_dupla($part_number);
 
+            // Etiqueta fora do formato esperado (ver etiqueta_producao_fora_do_padrao()):
+            // quase sempre é o coletor mandando duas leituras grudadas no mesmo bipe -
+            // a etiqueta concatenada nunca bate com nenhum código já gravado, então a
+            // checagem de duplicidade logo abaixo não pega, e a peça acaba contada duas
+            // vezes (foi assim que a nota id 3501/3505 foi liberada em dobro).
+            //
+            // Bloqueio sempre ativo: a etiqueta longa demais é barrada na hora, sem
+            // depender de nenhuma env var. A outra metade ("já tem uma igual liberada")
+            // é tratada pela checagem de duplicidade logo abaixo.
+            // Etiqueta de terceiros já foi validada por formato estrito (acima) - o
+            // limite de 32 caracteres não se aplica a ela (tem ~46).
+            if (!$eh_codigo_curto_sem_serial && extrair_part_number_etiqueta_terceiros($etiqueta) === false) {
+                $motivo_fora_padrao = etiqueta_producao_fora_do_padrao($etiqueta);
+                if ($motivo_fora_padrao !== null) {
+                    $usuario_fp = $_SESSION['usuario'] ?? 'SISTEMA';
+                    log_message(
+                        "warning",
+                        "Etiqueta de produção fora do padrão - BLOQUEADA"
+                        . " - Motivo: $motivo_fora_padrao, Código: $etiqueta, PartNumber: $part_number, Usuário: $usuario_fp"
+                    );
+                    $_SESSION['aviso'] = "Etiqueta de produção fora do padrão ($motivo_fora_padrao). Bipe uma etiqueta de cada vez, só a etiqueta de produção.";
+                    try {
+                        $conn->prepare("INSERT INTO validacoes (part_number1, part_number2, resultado, data, hora, usuario, codigo_expedicao, etiqueta_producao, eh_etiqueta_dupla) VALUES (?, ?, 'DUPLICADO', ?, ?, ?, ?, ?, ?)")
+                            ->execute([$part_number, '-', date('Y-m-d'), date('H:i:s'), $usuario_fp, '', $etiqueta, $eh_dupla ? 1 : 0]);
+                    } catch (PDOException $e) {
+                        log_message("error", "Erro ao registrar etiqueta fora do padrão: " . $e->getMessage());
+                    }
+                    break;
+                }
+            }
+
             // Impede reler a MESMA etiqueta de produção (código completo, com número
             // de série) que já foi bipada e liberada com sucesso.
             //
@@ -451,6 +536,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
                 $ja_bloqueado = $linha_existente !== false
                     && (!$eh_dupla || (int)$linha_existente['etiquetas_lidas'] >= 2);
+
+                // Modo "permitir duplicadas" (admin): deixa bipar de novo, sem aviso.
+                if ($ja_bloqueado && permitir_duplicadas_ativo()) {
+                    $ja_bloqueado = false;
+                }
 
                 if ($ja_bloqueado) {
                     $_SESSION['aviso'] = "Esta etiqueta de produção já foi bipada e liberada anteriormente. Não é permitido ler a mesma etiqueta duas vezes.";
@@ -523,9 +613,67 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 log_message("warning", "Tentativa de validar código de expedição vazio");
                 break;
             }
-            
+
+            // A etiqueta de PRODUÇÃO nunca pode ser bipada no campo da etiqueta de
+            // EXPEDIÇÃO. A etiqueta de expedição pode (e deve) se repetir entre
+            // peças - é a mesma caixa para várias -, então NÃO se bloqueia por ela
+            // repetir; bloqueia-se apenas quando o que foi bipado aqui é, na
+            // verdade, uma etiqueta de produção. Sem isto dava para "liberar" a
+            // carga bipando de novo a própria etiqueta de produção, já que a
+            // validação abaixo só checa se o Part Number está contido no código, e
+            // a etiqueta de produção contém o Part Number - furando a checagem de
+            // duplicidade do passo 1 (ver 'ler_etiqueta_producao' acima).
+            //
+            // Normaliza igual ao passo 1 (maiúsculas, sem espaços) para bater com o
+            // código bipado na produção e com o valor gravado em etiqueta_producao.
+            $codigo_expedicao_normalizado = strtoupper(str_replace(' ', '', $codigo_expedicao));
+            $codigo_producao_atual = strtoupper(str_replace(' ', '', $_SESSION['etiqueta_producao']['codigo_completo'] ?? ''));
+            $pn_esperado_bloqueio = $_SESSION['etiqueta_producao']['part_number'];
+            $eh_dupla_bloqueio = partnumber_tem_etiqueta_dupla($pn_esperado_bloqueio);
+
+            // (a) mesma etiqueta bipada na produção e na expedição.
+            $eh_etiqueta_producao_no_campo_expedicao =
+                $codigo_producao_atual !== '' && $codigo_expedicao_normalizado === $codigo_producao_atual;
+
+            // (b) qualquer etiqueta de produção já bipada e liberada antes
+            // (inclusive as de etiqueta dupla - a leitura repetida legítima é a da
+            // etiqueta de PRODUÇÃO no passo 1, nunca no campo de expedição).
+            if (!$eh_etiqueta_producao_no_campo_expedicao) {
+                try {
+                    $stmt_prod_relida = $conn->prepare("SELECT 1 FROM validacoes WHERE (etiqueta_producao = ? OR etiqueta_producao_2 = ?) AND resultado = 'LIBERADO' LIMIT 1");
+                    $stmt_prod_relida->execute([$codigo_expedicao_normalizado, $codigo_expedicao_normalizado]);
+                    $eh_etiqueta_producao_no_campo_expedicao = $stmt_prod_relida->fetchColumn() !== false;
+                    $stmt_prod_relida->closeCursor();
+                } catch (PDOException $e) {
+                    // Banco ocupado - melhor pedir para tentar de novo do que liberar sem checar.
+                    try {
+                        log_message("error", "Erro ao checar etiqueta de produção no campo de expedição: " . $e->getMessage());
+                    } catch (PDOException $e2) {
+                        // ignora - o aviso ao usuário já vai aparecer
+                    }
+                    $_SESSION['aviso'] = "Sistema ocupado processando outra bipagem. Tente novamente em alguns segundos.";
+                    break;
+                }
+            }
+
+            if ($eh_etiqueta_producao_no_campo_expedicao) {
+                $usuario_bloqueio = $_SESSION['usuario'] ?? 'SISTEMA';
+                $_SESSION['aviso'] = "A etiqueta de produção não pode ser bipada no campo da etiqueta de expedição. Bipe a etiqueta de expedição (da caixa/carga).";
+                log_message("warning", "Etiqueta de produção bipada no campo de expedição - Código: $codigo_expedicao_normalizado, PartNumber: $pn_esperado_bloqueio, Usuário: $usuario_bloqueio");
+
+                // Mesmo registro de tentativa bloqueada usado em 'ler_etiqueta_producao'.
+                // Best-effort: se a gravação falhar, não impede o aviso ao usuário.
+                try {
+                    $conn->prepare("INSERT INTO validacoes (part_number1, part_number2, resultado, data, hora, usuario, codigo_expedicao, etiqueta_producao, eh_etiqueta_dupla) VALUES (?, ?, 'DUPLICADO', ?, ?, ?, ?, ?, ?)")
+                        ->execute([$pn_esperado_bloqueio, '-', date('Y-m-d'), date('H:i:s'), $usuario_bloqueio, '', $codigo_expedicao_normalizado, $eh_dupla_bloqueio ? 1 : 0]);
+                } catch (PDOException $e) {
+                    log_message("error", "Erro ao registrar tentativa de duplicidade (campo expedição): " . $e->getMessage());
+                }
+                break;
+            }
+
             $part_number_esperado = $_SESSION['etiqueta_producao']['part_number'];
-            
+
             // Validar se o part number está contido no código de expedição
             $resultado_validacao = validar_part_number_etiqueta_expedicao($codigo_expedicao, $part_number_esperado);
             
@@ -604,7 +752,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     // e só entram as de part number que faz parte do lote
                     // cadastrado (ver adicionar_bipagens_lote() em auth.php).
                     try {
-                        $stmt = $conn->prepare("INSERT INTO validacoes (part_number1, part_number2, resultado, data, hora, usuario, codigo_expedicao, etiqueta_producao, eh_etiqueta_dupla) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)");
+                        // Modo "permitir duplicadas": se esta etiqueta já foi liberada
+                        // antes, o código vai para etiqueta_producao_duplicada (o
+                        // índice único de etiqueta_producao recusaria o INSERT).
+                        $etiqueta_ja_liberada = false;
+                        if (permitir_duplicadas_ativo() && $codigo_etiqueta_para_registro !== null && $codigo_etiqueta_para_registro !== '') {
+                            $stmt_ja = $conn->prepare("SELECT 1 FROM validacoes WHERE etiqueta_producao = ? AND resultado = 'LIBERADO' LIMIT 1");
+                            $stmt_ja->execute([$codigo_etiqueta_para_registro]);
+                            $etiqueta_ja_liberada = $stmt_ja->fetchColumn() !== false;
+                            $stmt_ja->closeCursor();
+                        }
+
+                        $stmt = $conn->prepare("INSERT INTO validacoes (part_number1, part_number2, resultado, data, hora, usuario, codigo_expedicao, etiqueta_producao, eh_etiqueta_dupla, duplicidade_confirmada, etiqueta_producao_duplicada) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
                         $stmt->execute([
                             $part_number_esperado,
                             $resultado_validacao['part_number_encontrado'] ?? $part_number_esperado,
@@ -613,8 +772,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                             $hr,
                             $usuario,
                             $codigo_expedicao,
-                            $codigo_etiqueta_para_registro,
-                            $eh_dupla_esperado ? 1 : 0
+                            // Etiqueta dupla mantém o código em etiqueta_producao (fora do índice único).
+                            ($etiqueta_ja_liberada && !$eh_dupla_esperado) ? null : $codigo_etiqueta_para_registro,
+                            $eh_dupla_esperado ? 1 : 0,
+                            $etiqueta_ja_liberada ? 1 : 0,
+                            $etiqueta_ja_liberada ? $codigo_etiqueta_para_registro : null
                         ]);
 
                         $tag_dupla = $eh_dupla_esperado ? " [ETIQUETA DUPLA - 1ª leitura]" : "";
@@ -683,6 +845,19 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             
             break;
             
+        case 'alternar_duplicadas':
+            if (!usuario_e_admin()) {
+                $_SESSION['aviso'] = "Somente administradores podem alterar esta configuração.";
+                break;
+            }
+            $novo_valor = permitir_duplicadas_ativo() ? '0' : '1';
+            config_set('permitir_duplicadas', $novo_valor, $_SESSION['usuario'] ?? 'SISTEMA');
+            log_message("warning", "Modo 'permitir duplicadas' " . ($novo_valor === '1' ? 'LIGADO' : 'DESLIGADO') . " por " . ($_SESSION['usuario'] ?? 'SISTEMA'));
+            $_SESSION['aviso'] = $novo_valor === '1'
+                ? "Bipagem de etiquetas duplicadas LIBERADA: etiquetas já lidas passam a ser aceitas sem aviso."
+                : "Bipagem de etiquetas duplicadas DESATIVADA: etiquetas já lidas voltam a ser bloqueadas.";
+            break;
+
         case 'finalizar_validacao':
             // Limpar todas as etiquetas e resultados
             log_message("info", "Validação finalizada pelo usuário");
@@ -763,6 +938,7 @@ $resultado_validacao = $_SESSION['resultado_validacao'] ?? null;
 $aviso = $_SESSION['aviso'] ?? null;
 $modal_erro = $_SESSION['modal_erro'] ?? null;
 $modal_sucesso = $_SESSION['modal_sucesso'] ?? null;
+$modo_duplicadas = usuario_e_admin() ? permitir_duplicadas_ativo() : false;
 
 // Limpar mensagens temporárias
 unset($_SESSION['aviso'], $_SESSION['modal_erro'], $_SESSION['modal_sucesso']);
@@ -1096,6 +1272,19 @@ if (usuario_e_lider_ou_admin()) {
                             <li><a class="dropdown-item" href="usuarios.php">
                                 <i class="fas fa-users-cog"></i> Gerenciar Usuários
                             </a></li>
+                            <li>
+                                <form method="POST" action="" class="m-0">
+                                    <input type="hidden" name="action" value="alternar_duplicadas">
+                                    <button type="submit" class="dropdown-item">
+                                        <i class="fas fa-clone"></i> Bipagens duplicadas:
+                                        <?php if ($modo_duplicadas): ?>
+                                        <span class="badge bg-danger">LIBERADAS</span>
+                                        <?php else: ?>
+                                        <span class="badge bg-secondary">bloqueadas</span>
+                                        <?php endif; ?>
+                                    </button>
+                                </form>
+                            </li>
                             <?php endif; ?>
                         </ul>
                     </li>
@@ -1744,4 +1933,4 @@ if (usuario_e_lider_ou_admin()) {
 <?php
 // Fechar conexão
 $conn = null;
-?>
+?>

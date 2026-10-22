@@ -90,6 +90,18 @@ function get_auth_conn() {
         $conn->exec("ALTER TABLE validacoes ADD COLUMN lote_nome TEXT");
     }
 
+    // Bipagem "liberada" com o modo "permitir duplicadas" ligado (ver
+    // permitir_duplicadas_ativo()): a etiqueta já tinha sido liberada antes e
+    // mesmo assim foi aceita. O código vai em etiqueta_producao_duplicada, e não
+    // em etiqueta_producao, para não colidir com o índice único das LIBERADAS.
+    $nomes_validacoes = array_column($colunas_validacoes, 'name');
+    if (!in_array('duplicidade_confirmada', $nomes_validacoes, true)) {
+        $conn->exec("ALTER TABLE validacoes ADD COLUMN duplicidade_confirmada INTEGER NOT NULL DEFAULT 0");
+    }
+    if (!in_array('etiqueta_producao_duplicada', $nomes_validacoes, true)) {
+        $conn->exec("ALTER TABLE validacoes ADD COLUMN etiqueta_producao_duplicada TEXT");
+    }
+
     // Índices para as buscas mais frequentes em `validacoes`, que só cresce
     // (histórico de expedição não é limpo) - sem eles, cada consulta abaixo
     // faz uma varredura completa da tabela:
@@ -186,7 +198,38 @@ function get_auth_conn() {
         atualizado_em TEXT NOT NULL
     )");
 
+    // Configurações gerais do sistema (chave/valor), alteráveis só por admin.
+    $conn->exec("CREATE TABLE IF NOT EXISTS configuracoes (
+        chave TEXT PRIMARY KEY,
+        valor TEXT NOT NULL,
+        atualizado_por TEXT,
+        atualizado_em TEXT
+    )");
+
     return $conn;
+}
+
+// ===== CONFIGURAÇÕES =====
+function config_get($chave, $padrao = null) {
+    $stmt = get_auth_conn()->prepare("SELECT valor FROM configuracoes WHERE chave = ?");
+    $stmt->execute([$chave]);
+    $valor = $stmt->fetchColumn();
+    $stmt->closeCursor();
+    return $valor !== false ? $valor : $padrao;
+}
+
+function config_set($chave, $valor, $usuario) {
+    get_auth_conn()->prepare("INSERT INTO configuracoes (chave, valor, atualizado_por, atualizado_em) VALUES (?, ?, ?, ?)
+        ON CONFLICT(chave) DO UPDATE SET valor = excluded.valor, atualizado_por = excluded.atualizado_por, atualizado_em = excluded.atualizado_em")
+        ->execute([$chave, (string)$valor, $usuario, date('Y-m-d H:i:s')]);
+}
+
+// Modo "permitir duplicadas": quando ligado por um admin (botão no menu
+// Sistema de Expedicao.php), a bipagem NÃO bloqueia mais a releitura de uma
+// etiqueta de produção já liberada - nenhum aviso, a leitura segue normal.
+// Necessário enquanto etiquetas diferentes saírem com o mesmo QR code.
+function permitir_duplicadas_ativo() {
+    return config_get('permitir_duplicadas', '0') === '1';
 }
 
 // ===== LOGS (gravados no banco, tabela `logs`) =====
@@ -482,7 +525,8 @@ function adicionar_bipagens_lote($lote_id, array $ids, $usuario) {
     if ($lote === null) {
         return "Lote não encontrado.";
     }
-    if ($lote['status'] === 'assinado') {
+    $pos_assinatura = $lote['status'] === 'assinado';
+    if ($pos_assinatura && !usuario_e_admin()) {
         return "Este lote já foi assinado e não pode mais ser alterado.";
     }
 
@@ -496,8 +540,8 @@ function adicionar_bipagens_lote($lote_id, array $ids, $usuario) {
         return "Nenhuma das bipagens selecionadas estava disponível (pode já ter sido movida por outro usuário).";
     }
 
-    registrar_movimentacao_lote($lote_id, 'bipagem_adicionada', $usuario);
-    log_message('info', "Usuário '$usuario' adicionou $qtd bipagem(ns) (ids: " . implode(',', $ids) . ") ao lote '{$lote['nome']}'");
+    registrar_movimentacao_lote($lote_id, $pos_assinatura ? 'bipagem_adicionada_admin' : 'bipagem_adicionada', $usuario);
+    log_message('info', "Usuário '$usuario' adicionou $qtd bipagem(ns) (ids: " . implode(',', $ids) . ") ao lote '{$lote['nome']}'" . ($pos_assinatura ? ' [lote já assinado - edição admin]' : ''));
 
     return true;
 }
@@ -515,7 +559,8 @@ function remover_bipagem_lote($lote_id, $validacao_id, $usuario) {
     if ($lote === null) {
         return "Lote não encontrado.";
     }
-    if ($lote['status'] === 'assinado') {
+    $pos_assinatura = $lote['status'] === 'assinado';
+    if ($pos_assinatura && !usuario_e_admin()) {
         return "Este lote já foi assinado e não pode mais ser alterado.";
     }
 
@@ -531,8 +576,8 @@ function remover_bipagem_lote($lote_id, $validacao_id, $usuario) {
     $stmt = $conn->prepare("UPDATE validacoes SET lote_nome = NULL WHERE id = ?");
     $stmt->execute([$validacao_id]);
 
-    registrar_movimentacao_lote($lote_id, 'bipagem_removida', $usuario);
-    log_message('info', "Usuário '$usuario' removeu a bipagem #$validacao_id ({$bipagem['part_number1']} / {$bipagem['part_number2']}) do lote '{$lote['nome']}'");
+    registrar_movimentacao_lote($lote_id, $pos_assinatura ? 'bipagem_removida_admin' : 'bipagem_removida', $usuario);
+    log_message('info', "Usuário '$usuario' removeu a bipagem #$validacao_id ({$bipagem['part_number1']} / {$bipagem['part_number2']}) do lote '{$lote['nome']}'" . ($pos_assinatura ? ' [lote já assinado - edição admin]' : ''));
 
     return true;
 }
@@ -590,6 +635,54 @@ function confirmar_dados_lote($lote_id, $usuario, $placa, $motorista, $data_expe
     }
 
     registrar_movimentacao_lote($lote_id, 'confirmado', $usuario);
+
+    return true;
+}
+
+// Edita os dados de expedição (placa, motorista, data, nota, volume) de um
+// lote JÁ ASSINADO - só admin pode chamar (checagem reforçada aqui, além do
+// exigir_admin() em confirmar_lote.php), para corrigir erro de digitação
+// depois que o motorista já assinou, sem precisar desfazer a assinatura.
+// Diferente de confirmar_dados_lote(), não mexe no status do lote (continua
+// 'assinado') nem exige que esteja em 'criado'/'aguardando_assinatura'.
+// Retorna true em caso de sucesso, ou uma string com o erro.
+function editar_dados_lote_admin($lote_id, $usuario, $placa, $motorista, $data_expedicao, $numero_nota, $volume) {
+    if (!usuario_e_admin()) {
+        return "Apenas administradores podem editar um lote já assinado.";
+    }
+
+    $placa = trim($placa);
+    $motorista = trim($motorista);
+    $data_expedicao = trim($data_expedicao);
+    $numero_nota = trim($numero_nota);
+    $volume = trim($volume);
+
+    if ($placa === '' || $motorista === '' || $data_expedicao === '' || $numero_nota === '' || $volume === '') {
+        return "Preencha placa, motorista, data de expedição, número da nota e volume carregado.";
+    }
+
+    $conn = get_auth_conn();
+
+    $stmt_dup = $conn->prepare("SELECT nome FROM lotes WHERE numero_nota = ? AND id != ?");
+    $stmt_dup->execute([$numero_nota, $lote_id]);
+    $lote_duplicado = $stmt_dup->fetchColumn();
+    if ($lote_duplicado !== false) {
+        return "O número da nota \"$numero_nota\" já está em uso pelo lote $lote_duplicado.";
+    }
+
+    $stmt = $conn->prepare("
+        UPDATE lotes
+        SET placa = ?, motorista = ?, data_expedicao = ?, numero_nota = ?, volume = ?
+        WHERE id = ? AND status = 'assinado'
+    ");
+    $stmt->execute([$placa, $motorista, $data_expedicao, $numero_nota, $volume, $lote_id]);
+
+    if ($stmt->rowCount() === 0) {
+        return "Este lote não está assinado (use a confirmação normal) ou não foi encontrado.";
+    }
+
+    registrar_movimentacao_lote($lote_id, 'editado_admin', $usuario);
+    log_message('info', "Admin '$usuario' editou os dados de expedição do lote #$lote_id já assinado.");
 
     return true;
 }
@@ -662,6 +755,30 @@ function excluir_lote($lote_id, $usuario, $eh_admin) {
     return true;
 }
 
+// Marca/desmarca uma bipagem como elegível para entrar em lote
+// ('elegivel_lote' - ver Expedicao.php), sem excluí-la: ela continua
+// existindo e aparecendo em leituras.php/dashboard.php, só some das telas de
+// criação/edição de lote (lotes.php, lote_bipagens.php) enquanto estiver
+// desmarcada. Uso: admin quer tirar uma bipagem de circulação para montagem
+// de lote (ex: erro de operação, peça retida) sem mexer no histórico.
+// Só se aplica a bipagens ainda livres (sem lote) - uma vez em um lote, a
+// elegibilidade não é mais relevante para ela. Retorna true em caso de
+// sucesso, ou uma string com o erro.
+function definir_elegibilidade_lote($id, $elegivel, $usuario) {
+    $conn = get_auth_conn();
+    $stmt = $conn->prepare("UPDATE validacoes SET elegivel_lote = ? WHERE id = ? AND lote_nome IS NULL AND resultado = 'LIBERADO'");
+    $stmt->execute([$elegivel ? 1 : 0, (int)$id]);
+
+    if ($stmt->rowCount() === 0) {
+        return "Bipagem não encontrada, ou não está mais livre (sem lote) e liberada.";
+    }
+
+    $acao = $elegivel ? 'reincluiu' : 'ocultou';
+    log_message('info', "Usuário '$usuario' $acao a bipagem #{$id} da criação de lote (elegivel_lote = " . ($elegivel ? 1 : 0) . ")");
+
+    return true;
+}
+
 // Rótulo (texto + classe de badge) exibido para o status de um lote.
 // Compartilhado por dashboard.php e lote_bipagens.php.
 function rotulo_status_lote($status) {
@@ -678,6 +795,9 @@ function rotulo_acao_movimentacao($acao) {
     switch ($acao) {
         case 'confirmado': return ['Dados de expedição confirmados', 'bg-primary'];
         case 'assinado': return ['Assinado pelo motorista', 'bg-success'];
+        case 'editado_admin': return ['Dados editados por admin (pós-assinatura)', 'bg-dark'];
+        case 'bipagem_adicionada_admin': return ['Bipagem(ns) adicionada(s) por admin (pós-assinatura)', 'bg-dark'];
+        case 'bipagem_removida_admin': return ['Bipagem removida por admin (pós-assinatura)', 'bg-dark'];
         case 'bipagem_adicionada': return ['Bipagem(ns) adicionada(s)', 'bg-info'];
         case 'bipagem_removida': return ['Bipagem removida', 'bg-warning text-dark'];
         default: return ['Lote criado', 'bg-secondary'];

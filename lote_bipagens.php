@@ -16,7 +16,7 @@ if ($lote === null) {
     exit;
 }
 
-if ($lote['status'] === 'assinado') {
+if ($lote['status'] === 'assinado' && !usuario_e_admin()) {
     $_SESSION['aviso'] = "Este lote já foi assinado e não pode mais ser alterado.";
     header('Location: dashboard.php');
     exit;

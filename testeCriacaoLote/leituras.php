@@ -9,33 +9,6 @@ $conn = get_auth_conn();
 
 $eh_admin = usuario_e_admin();
 
-// Admin liga/desliga leituras selecionadas para a criação de lote (elegivel_lote).
-if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'elegibilidade_leituras') {
-    $habilitar = ($_POST['op'] ?? '') === 'habilitar';
-    $resultado = definir_elegibilidade_leituras($_POST['ids'] ?? [], $habilitar, usuario_logado());
-    if (is_int($resultado)) {
-        if ($resultado > 0) {
-            $_SESSION['leituras_msg'] = $habilitar
-                ? "$resultado leitura(s) reabilitada(s): voltam a aparecer na criação de lote."
-                : "$resultado leitura(s) desabilitada(s): não aparecem mais na criação de lote.";
-            $_SESSION['leituras_msg_tipo'] = 'success';
-        } else {
-            $_SESSION['leituras_msg'] = "Nenhuma leitura alterada (já estavam nesse estado, já pertencem a um lote, ou não foram encontradas).";
-            $_SESSION['leituras_msg_tipo'] = 'warning';
-        }
-    } else {
-        $_SESSION['leituras_msg'] = $resultado;
-        $_SESSION['leituras_msg_tipo'] = 'warning';
-    }
-    $qs = trim((string)($_POST['retorno_qs'] ?? ''), '?');
-    header('Location: leituras.php' . ($qs !== '' ? '?' . $qs : ''));
-    exit;
-}
-
-$leituras_msg = $_SESSION['leituras_msg'] ?? null;
-$leituras_msg_tipo = $_SESSION['leituras_msg_tipo'] ?? 'info';
-unset($_SESSION['leituras_msg'], $_SESSION['leituras_msg_tipo']);
-
 $filtro_resultado = $_GET['resultado'] ?? '';
 if (!in_array($filtro_resultado, ['LIBERADO', 'REJEITADO', 'DUPLICADO'], true)) {
     $filtro_resultado = '';
@@ -134,6 +107,35 @@ $opcoes_tamanho_pagina = [50, 100, 300, 1000];
 $pg = paginacao_calcular($total_leituras, $opcoes_tamanho_pagina, 100);
 $leituras = array_slice($leituras_filtradas, $pg['offset'], $pg['tamanho_pagina']);
 
+// Para cada linha DUPLICADO exibida na página, busca no banco (sem os filtros
+// da tela, senão a bipagem original que liberou a etiqueta poderia ficar de
+// fora) todas as outras vezes que a mesma etiqueta de produção apareceu -
+// mesma checagem de igualdade usada no bloqueio em Expedicao.php
+// (etiqueta_producao OU etiqueta_producao_2), incluindo outras duplicidades
+// caso a etiqueta tenha sido lida mais de duas vezes.
+$historico_por_etiqueta = [];
+$etiquetas_duplicadas = [];
+foreach ($leituras as $l) {
+    if ($l['resultado'] === 'DUPLICADO' && !empty($l['etiqueta_producao'])) {
+        $etiquetas_duplicadas[$l['etiqueta_producao']] = true;
+    }
+}
+if (!empty($etiquetas_duplicadas)) {
+    $valores = array_keys($etiquetas_duplicadas);
+    $placeholders = implode(',', array_fill(0, count($valores), '?'));
+    $stmt_hist = $conn->prepare(
+        "SELECT * FROM validacoes WHERE etiqueta_producao IN ($placeholders) OR etiqueta_producao_2 IN ($placeholders) ORDER BY data, hora, id"
+    );
+    $stmt_hist->execute(array_merge($valores, $valores));
+    foreach ($stmt_hist->fetchAll(PDO::FETCH_ASSOC) as $h) {
+        foreach ([$h['etiqueta_producao'], $h['etiqueta_producao_2']] as $codigo_h) {
+            if ($codigo_h !== null && $codigo_h !== '' && isset($etiquetas_duplicadas[$codigo_h])) {
+                $historico_por_etiqueta[$codigo_h][$h['id']] = $h;
+            }
+        }
+    }
+}
+
 $cliente_filtro_ativo = $cliente_aplicado && count($clientes_selecionados) < count($opcoes_cliente);
 $descricao_filtro_ativo = $descricao_aplicado && count($descricoes_selecionadas) < count($opcoes_descricao);
 
@@ -218,6 +220,18 @@ function leituras_url_sem($chaves) {
         }
         .leitura-desabilitada > td { background-color: #f1f3f5; }
         .leitura-desabilitada > td:not(:first-child) { opacity: .5; }
+        .leitura-duplicada-toggle {
+            cursor: pointer;
+        }
+        .leitura-duplicada-toggle:hover {
+            filter: brightness(0.97);
+        }
+        .leitura-duplicada-toggle.aberta .leitura-duplicada-icone {
+            transform: rotate(180deg);
+        }
+        .leitura-duplicada-icone {
+            transition: transform 0.2s ease;
+        }
     </style>
 </head>
 <body>
@@ -237,13 +251,6 @@ function leituras_url_sem($chaves) {
     </div>
 
     <div class="container">
-        <?php if ($leituras_msg): ?>
-        <div class="alert alert-<?php echo htmlspecialchars($leituras_msg_tipo); ?> alert-dismissible fade show">
-            <i class="fas fa-circle-info"></i> <?php echo htmlspecialchars($leituras_msg); ?>
-            <button type="button" class="btn-close" data-bs-dismiss="alert"></button>
-        </div>
-        <?php endif; ?>
-
         <div class="card mb-3">
             <div class="card-header filtro-toggle" role="button" data-bs-toggle="collapse" data-bs-target="#filtrosLeituras" aria-expanded="<?php echo $tem_filtro_ativo ? 'true' : 'false'; ?>" aria-controls="filtrosLeituras">
                 <span><i class="fas fa-filter"></i> Filtros
@@ -364,24 +371,8 @@ function leituras_url_sem($chaves) {
             </div>
         </div>
 
-        <?php if ($eh_admin): ?>
-        <form method="POST" action="leituras.php" id="formDesabilitar">
-            <input type="hidden" name="action" value="elegibilidade_leituras">
-            <input type="hidden" name="retorno_qs" value="<?php echo htmlspecialchars(http_build_query($_GET)); ?>">
-        <?php endif; ?>
-
         <div class="barra-acoes d-flex justify-content-between align-items-center flex-wrap gap-2">
             <span class="badge bg-secondary"><?php echo $total_leituras; ?> leitura(s) <?php echo $tem_filtro_ativo ? 'encontrada(s)' : 'no total'; ?></span>
-            <?php if ($eh_admin): ?>
-            <div class="d-flex gap-2">
-                <button type="submit" name="op" value="habilitar" class="btn btn-sm btn-success btn-elegibilidade" disabled>
-                    <i class="fas fa-rotate-left"></i> Reabilitar selecionadas (<span class="contadorSel">0</span>)
-                </button>
-                <button type="submit" name="op" value="desabilitar" class="btn btn-sm btn-danger btn-elegibilidade" disabled>
-                    <i class="fas fa-ban"></i> Desabilitar selecionadas (<span class="contadorSel">0</span>)
-                </button>
-            </div>
-            <?php endif; ?>
         </div>
 
         <?php paginacao_html($pg['pagina_atual'], $pg['total_paginas'], $pg['tamanho_pagina'], $opcoes_tamanho_pagina); ?>
@@ -389,9 +380,6 @@ function leituras_url_sem($chaves) {
         <div class="card">
             <div class="card-header fw-bold">
                 <i class="fas fa-list"></i> Leituras — página <?php echo $pg['pagina_atual']; ?> de <?php echo $pg['total_paginas']; ?> (<?php echo $total_leituras; ?> no total)
-                <?php if ($eh_admin): ?>
-                <span class="text-muted small fw-normal ms-2">Marque leituras e use "Desabilitar" (some da criação de lote, continua no histórico) ou "Reabilitar". Leituras desabilitadas só aparecem para admin.</span>
-                <?php endif; ?>
             </div>
             <div class="card-body p-0">
                 <?php if (empty($leituras)): ?>
@@ -403,9 +391,6 @@ function leituras_url_sem($chaves) {
                     <table class="table table-striped mb-0">
                         <thead>
                             <tr>
-                                <?php if ($eh_admin): ?>
-                                <th style="width:2.5rem;"><input type="checkbox" class="form-check-input" id="selTodas" title="Selecionar todas as leituras (sem lote) desta página"></th>
-                                <?php endif; ?>
                                 <th>ID</th>
                                 <th>Part Number Produção</th>
                                 <th>Part Number Expedição</th>
@@ -421,27 +406,26 @@ function leituras_url_sem($chaves) {
                         </thead>
                         <tbody>
                             <?php foreach ($leituras as $l): ?>
-                            <?php $leitura_desabilitada = (int)($l['elegivel_lote'] ?? 1) === 0; ?>
-                            <tr class="<?php echo $leitura_desabilitada ? 'leitura-desabilitada' : ($l['_colombia'] ? 'table-warning' : ''); ?>">
-                                <?php if ($eh_admin): ?>
-                                <td>
-                                    <?php if ($l['lote_nome'] === null): ?>
-                                    <input type="checkbox" class="form-check-input chk-leitura" name="ids[]" value="<?php echo (int)$l['id']; ?>"
-                                           data-estado="<?php echo $leitura_desabilitada ? 'desabilitada' : 'ativa'; ?>">
-                                    <?php else: ?>
-                                    <span class="text-muted" title="Já está em um lote">—</span>
-                                    <?php endif; ?>
-                                </td>
-                                <?php endif; ?>
+                            <?php
+                            $leitura_desabilitada = (int)($l['elegivel_lote'] ?? 1) === 0;
+                            $historico_desta = [];
+                            if ($l['resultado'] === 'DUPLICADO' && !empty($l['etiqueta_producao']) && isset($historico_por_etiqueta[$l['etiqueta_producao']])) {
+                                $historico_desta = $historico_por_etiqueta[$l['etiqueta_producao']];
+                                unset($historico_desta[$l['id']]);
+                            }
+                            $tem_historico = !empty($historico_desta);
+                            $classe_tr = $leitura_desabilitada ? 'leitura-desabilitada' : ($l['_colombia'] ? 'table-warning' : '');
+                            $classe_tr .= $tem_historico ? ' leitura-duplicada-toggle' : '';
+                            ?>
+                            <tr class="<?php echo trim($classe_tr); ?>"
+                                <?php if ($tem_historico): ?>role="button" tabindex="0" data-toggle-hist="hist-<?php echo (int)$l['id']; ?>" title="Clique para ver as outras leituras desta mesma etiqueta"<?php endif; ?>>
                                 <td>
                                     <?php echo (int)$l['id']; ?>
+                                    <?php if ($tem_historico): ?>
+                                    <i class="fas fa-chevron-down small text-muted leitura-duplicada-icone"></i>
+                                    <?php endif; ?>
                                     <?php if ($leitura_desabilitada): ?>
                                     <br><span class="badge bg-dark" title="Não aparece na criação de lote"><i class="fas fa-ban"></i> fora de lote</span>
-                                    <?php if ($eh_admin && $l['lote_nome'] === null): ?>
-                                    <br><button type="button" class="btn btn-outline-success btn-sm py-0 mt-1 btn-reabilitar-linha">
-                                        <i class="fas fa-rotate-left"></i> Reabilitar
-                                    </button>
-                                    <?php endif; ?>
                                     <?php endif; ?>
                                 </td>
                                 <?php
@@ -460,6 +444,9 @@ function leituras_url_sem($chaves) {
                                     <span class="badge bg-primary" title="Este part number está cadastrado como etiqueta dupla">
                                         <i class="fas fa-clone"></i> Dupla
                                     </span>
+                                    <?php endif; ?>
+                                    <?php if (!empty($l['duplicidade_confirmada'])): ?>
+                                    <span class="badge bg-danger" title="Etiqueta já liberada antes, aceita com o modo 'permitir duplicadas' ligado<?php echo !empty($l['etiqueta_producao_duplicada']) ? ' - Código: ' . htmlspecialchars($l['etiqueta_producao_duplicada']) : ''; ?>"><i class="fas fa-exclamation-triangle"></i> Duplicada aceita</span>
                                     <?php endif; ?>
                                     <?php if ((int)$l['etiquetas_lidas'] > 1): ?>
                                     <span class="badge bg-info text-dark" title="<?php echo (int)$l['etiquetas_lidas']; ?> etiquetas lidas para esta peça, contadas como 1 bipagem">
@@ -492,11 +479,64 @@ function leituras_url_sem($chaves) {
                                 <td>
                                     <?php if ($l['lote_nome']): ?>
                                     <span class="badge bg-primary"><?php echo htmlspecialchars($l['lote_nome']); ?></span>
+                                    <?php elseif ((int)$l['elegivel_lote'] === 0 && $l['resultado'] === 'LIBERADO'): ?>
+                                    <span class="badge bg-dark" title="Não aparece na tela de criação de lote - para desocultar, veja a seção &quot;Bipagens Ocultas&quot; em Lotes">
+                                        <i class="fas fa-eye-slash"></i> Oculta do lote
+                                    </span>
                                     <?php else: ?>
                                     <span class="text-muted">-</span>
                                     <?php endif; ?>
                                 </td>
                             </tr>
+                            <?php if ($tem_historico): ?>
+                            <tr id="hist-<?php echo (int)$l['id']; ?>" class="leitura-duplicada-historico" hidden>
+                                <td colspan="11" class="bg-light p-0">
+                                    <div class="p-3">
+                                        <div class="small fw-bold text-muted mb-2">
+                                            <i class="fas fa-clock-rotate-left"></i> Outras leituras desta etiqueta (<?php echo htmlspecialchars($l['etiqueta_producao']); ?>):
+                                        </div>
+                                        <table class="table table-sm table-bordered mb-0 bg-white">
+                                            <thead>
+                                                <tr>
+                                                    <th>ID</th>
+                                                    <th>Resultado</th>
+                                                    <th>Data</th>
+                                                    <th>Hora</th>
+                                                    <th>Usuário</th>
+                                                    <th>Lote</th>
+                                                </tr>
+                                            </thead>
+                                            <tbody>
+                                                <?php foreach ($historico_desta as $h): ?>
+                                                <tr>
+                                                    <td><?php echo (int)$h['id']; ?></td>
+                                                    <td>
+                                                        <?php if ($h['resultado'] === 'LIBERADO'): ?>
+                                                        <span class="badge bg-success">LIBERADO</span>
+                                                        <?php elseif ($h['resultado'] === 'DUPLICADO'): ?>
+                                                        <span class="badge bg-warning text-dark">DUPLICADO</span>
+                                                        <?php else: ?>
+                                                        <span class="badge bg-danger">REJEITADO</span>
+                                                        <?php endif; ?>
+                                                    </td>
+                                                    <td><?php echo htmlspecialchars($h['data']); ?></td>
+                                                    <td><?php echo htmlspecialchars($h['hora']); ?></td>
+                                                    <td><?php echo htmlspecialchars($h['usuario']); ?></td>
+                                                    <td>
+                                                        <?php if ($h['lote_nome']): ?>
+                                                        <span class="badge bg-primary"><?php echo htmlspecialchars($h['lote_nome']); ?></span>
+                                                        <?php else: ?>
+                                                        <span class="text-muted">-</span>
+                                                        <?php endif; ?>
+                                                    </td>
+                                                </tr>
+                                                <?php endforeach; ?>
+                                            </tbody>
+                                        </table>
+                                    </div>
+                                </td>
+                            </tr>
+                            <?php endif; ?>
                             <?php endforeach; ?>
                         </tbody>
                     </table>
@@ -504,9 +544,6 @@ function leituras_url_sem($chaves) {
                 <?php endif; ?>
             </div>
         </div>
-        <?php if ($eh_admin): ?>
-        </form>
-        <?php endif; ?>
 
         <?php paginacao_html($pg['pagina_atual'], $pg['total_paginas'], $pg['tamanho_pagina'], $opcoes_tamanho_pagina); ?>
     </div>
@@ -546,71 +583,21 @@ function leituras_url_sem($chaves) {
             });
         });
 
-        // Habilitar / desabilitar leituras selecionadas (admin): contador,
-        // "selecionar todas da página" e confirmação antes de enviar.
-        (function () {
-            var form = document.getElementById('formDesabilitar');
-            if (!form) { return; }
-            var chks = function () { return form.querySelectorAll('.chk-leitura'); };
-            var contadores = document.querySelectorAll('.contadorSel');
-            var btnHabilitar = form.querySelector('button[value="habilitar"]');
-            var btnDesabilitar = form.querySelector('button[value="desabilitar"]');
-            var selTodas = document.getElementById('selTodas');
-
-            function marcadas() { return form.querySelectorAll('.chk-leitura:checked'); }
-
-            // Ambos os botões ficam ativos com qualquer seleção; o servidor só
-            // muda as que estão no estado oposto (reabilitar afeta só as
-            // desabilitadas, e vice-versa) e informa quantas mudaram.
-            function atualizar() {
-                var n = marcadas().length;
-                contadores.forEach(function (c) { c.textContent = n; });
-                btnHabilitar.disabled = n === 0;
-                btnDesabilitar.disabled = n === 0;
+        document.querySelectorAll('.leitura-duplicada-toggle').forEach(function (linha) {
+            function alternar() {
+                var alvo = document.getElementById(linha.dataset.toggleHist);
+                if (!alvo) return;
+                alvo.hidden = !alvo.hidden;
+                linha.classList.toggle('aberta', !alvo.hidden);
             }
-
-            chks().forEach(function (c) { c.addEventListener('change', atualizar); });
-
-            selTodas?.addEventListener('change', function () {
-                chks().forEach(function (c) { c.checked = selTodas.checked; });
-                atualizar();
-            });
-
-            // Botão "Reabilitar" em cada linha desabilitada: marca só aquela
-            // linha e envia como reabilitação.
-            function limparOpOculto() {
-                form.querySelectorAll('input[type="hidden"][name="op"]').forEach(function (i) { i.remove(); });
-            }
-
-            form.querySelectorAll('.btn-reabilitar-linha').forEach(function (btn) {
-                btn.addEventListener('click', function (e) {
+            linha.addEventListener('click', alternar);
+            linha.addEventListener('keydown', function (e) {
+                if (e.key === 'Enter' || e.key === ' ') {
                     e.preventDefault();
-                    limparOpOculto();
-                    chks().forEach(function (c) { c.checked = false; });
-                    var chk = btn.closest('tr').querySelector('.chk-leitura');
-                    if (chk) { chk.checked = true; }
-                    var hid = document.createElement('input');
-                    hid.type = 'hidden';
-                    hid.name = 'op';
-                    hid.value = 'habilitar';
-                    form.appendChild(hid);
-                    if (form.requestSubmit) { form.requestSubmit(); } else { form.submit(); }
-                });
+                    alternar();
+                }
             });
-
-            form.addEventListener('submit', function (e) {
-                var n = marcadas().length;
-                if (n === 0) { e.preventDefault(); limparOpOculto(); return; }
-                var reabilitar = (document.activeElement && document.activeElement.value === 'habilitar')
-                    || !!form.querySelector('input[type="hidden"][name="op"][value="habilitar"]');
-                var msg = reabilitar
-                    ? 'Reabilitar ' + n + ' leitura(s)? As que estão desabilitadas voltam a aparecer na criação de lote.'
-                    : 'Desabilitar ' + n + ' leitura(s)? As que estão ativas somem da criação de lote (continuam no histórico).';
-                if (!confirm(msg)) { e.preventDefault(); limparOpOculto(); }
-            });
-
-            atualizar();
-        })();
+        });
     </script>
 </body>
 </html>

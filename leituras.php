@@ -100,6 +100,35 @@ $opcoes_tamanho_pagina = [50, 100, 300, 1000];
 $pg = paginacao_calcular($total_leituras, $opcoes_tamanho_pagina, 100);
 $leituras = array_slice($leituras_filtradas, $pg['offset'], $pg['tamanho_pagina']);
 
+// Para cada linha DUPLICADO exibida na página, busca no banco (sem os filtros
+// da tela, senão a bipagem original que liberou a etiqueta poderia ficar de
+// fora) todas as outras vezes que a mesma etiqueta de produção apareceu -
+// mesma checagem de igualdade usada no bloqueio em Expedicao.php
+// (etiqueta_producao OU etiqueta_producao_2), incluindo outras duplicidades
+// caso a etiqueta tenha sido lida mais de duas vezes.
+$historico_por_etiqueta = [];
+$etiquetas_duplicadas = [];
+foreach ($leituras as $l) {
+    if ($l['resultado'] === 'DUPLICADO' && !empty($l['etiqueta_producao'])) {
+        $etiquetas_duplicadas[$l['etiqueta_producao']] = true;
+    }
+}
+if (!empty($etiquetas_duplicadas)) {
+    $valores = array_keys($etiquetas_duplicadas);
+    $placeholders = implode(',', array_fill(0, count($valores), '?'));
+    $stmt_hist = $conn->prepare(
+        "SELECT * FROM validacoes WHERE etiqueta_producao IN ($placeholders) OR etiqueta_producao_2 IN ($placeholders) ORDER BY data, hora, id"
+    );
+    $stmt_hist->execute(array_merge($valores, $valores));
+    foreach ($stmt_hist->fetchAll(PDO::FETCH_ASSOC) as $h) {
+        foreach ([$h['etiqueta_producao'], $h['etiqueta_producao_2']] as $codigo_h) {
+            if ($codigo_h !== null && $codigo_h !== '' && isset($etiquetas_duplicadas[$codigo_h])) {
+                $historico_por_etiqueta[$codigo_h][$h['id']] = $h;
+            }
+        }
+    }
+}
+
 $cliente_filtro_ativo = $cliente_aplicado && count($clientes_selecionados) < count($opcoes_cliente);
 $descricao_filtro_ativo = $descricao_aplicado && count($descricoes_selecionadas) < count($opcoes_descricao);
 
@@ -181,6 +210,18 @@ function leituras_url_sem($chaves) {
         }
         .filtro-toggle[aria-expanded="true"] .filtro-toggle-icon {
             transform: rotate(180deg);
+        }
+        .leitura-duplicada-toggle {
+            cursor: pointer;
+        }
+        .leitura-duplicada-toggle:hover {
+            filter: brightness(0.97);
+        }
+        .leitura-duplicada-toggle.aberta .leitura-duplicada-icone {
+            transform: rotate(180deg);
+        }
+        .leitura-duplicada-icone {
+            transition: transform 0.2s ease;
         }
     </style>
 </head>
@@ -356,8 +397,22 @@ function leituras_url_sem($chaves) {
                         </thead>
                         <tbody>
                             <?php foreach ($leituras as $l): ?>
-                            <tr class="<?php echo $l['_colombia'] ? 'table-warning' : ''; ?>">
-                                <td><?php echo (int)$l['id']; ?></td>
+                            <?php
+                            $historico_desta = [];
+                            if ($l['resultado'] === 'DUPLICADO' && !empty($l['etiqueta_producao']) && isset($historico_por_etiqueta[$l['etiqueta_producao']])) {
+                                $historico_desta = $historico_por_etiqueta[$l['etiqueta_producao']];
+                                unset($historico_desta[$l['id']]);
+                            }
+                            $tem_historico = !empty($historico_desta);
+                            ?>
+                            <tr class="<?php echo $l['_colombia'] ? 'table-warning' : ''; ?><?php echo $tem_historico ? ' leitura-duplicada-toggle' : ''; ?>"
+                                <?php if ($tem_historico): ?>role="button" tabindex="0" data-toggle-hist="hist-<?php echo (int)$l['id']; ?>" title="Clique para ver as outras leituras desta mesma etiqueta"<?php endif; ?>>
+                                <td>
+                                    <?php echo (int)$l['id']; ?>
+                                    <?php if ($tem_historico): ?>
+                                    <i class="fas fa-chevron-down small text-muted leitura-duplicada-icone"></i>
+                                    <?php endif; ?>
+                                </td>
                                 <?php
                                 // Tooltip de depuração: código(s) real(is) da etiqueta de produção
                                 // lida, pra comparar visualmente com o texto cadastrado em "Part
@@ -374,6 +429,9 @@ function leituras_url_sem($chaves) {
                                     <span class="badge bg-primary" title="Este part number está cadastrado como etiqueta dupla">
                                         <i class="fas fa-clone"></i> Dupla
                                     </span>
+                                    <?php endif; ?>
+                                    <?php if (!empty($l['duplicidade_confirmada'])): ?>
+                                    <span class="badge bg-danger" title="Etiqueta já liberada antes, aceita com o modo 'permitir duplicadas' ligado<?php echo !empty($l['etiqueta_producao_duplicada']) ? ' - Código: ' . htmlspecialchars($l['etiqueta_producao_duplicada']) : ''; ?>"><i class="fas fa-exclamation-triangle"></i> Duplicada aceita</span>
                                     <?php endif; ?>
                                     <?php if ((int)$l['etiquetas_lidas'] > 1): ?>
                                     <span class="badge bg-info text-dark" title="<?php echo (int)$l['etiquetas_lidas']; ?> etiquetas lidas para esta peça, contadas como 1 bipagem">
@@ -406,11 +464,64 @@ function leituras_url_sem($chaves) {
                                 <td>
                                     <?php if ($l['lote_nome']): ?>
                                     <span class="badge bg-primary"><?php echo htmlspecialchars($l['lote_nome']); ?></span>
+                                    <?php elseif ((int)$l['elegivel_lote'] === 0 && $l['resultado'] === 'LIBERADO'): ?>
+                                    <span class="badge bg-dark" title="Não aparece na tela de criação de lote - para desocultar, veja a seção &quot;Bipagens Ocultas&quot; em Lotes">
+                                        <i class="fas fa-eye-slash"></i> Oculta do lote
+                                    </span>
                                     <?php else: ?>
                                     <span class="text-muted">-</span>
                                     <?php endif; ?>
                                 </td>
                             </tr>
+                            <?php if ($tem_historico): ?>
+                            <tr id="hist-<?php echo (int)$l['id']; ?>" class="leitura-duplicada-historico" hidden>
+                                <td colspan="11" class="bg-light p-0">
+                                    <div class="p-3">
+                                        <div class="small fw-bold text-muted mb-2">
+                                            <i class="fas fa-clock-rotate-left"></i> Outras leituras desta etiqueta (<?php echo htmlspecialchars($l['etiqueta_producao']); ?>):
+                                        </div>
+                                        <table class="table table-sm table-bordered mb-0 bg-white">
+                                            <thead>
+                                                <tr>
+                                                    <th>ID</th>
+                                                    <th>Resultado</th>
+                                                    <th>Data</th>
+                                                    <th>Hora</th>
+                                                    <th>Usuário</th>
+                                                    <th>Lote</th>
+                                                </tr>
+                                            </thead>
+                                            <tbody>
+                                                <?php foreach ($historico_desta as $h): ?>
+                                                <tr>
+                                                    <td><?php echo (int)$h['id']; ?></td>
+                                                    <td>
+                                                        <?php if ($h['resultado'] === 'LIBERADO'): ?>
+                                                        <span class="badge bg-success">LIBERADO</span>
+                                                        <?php elseif ($h['resultado'] === 'DUPLICADO'): ?>
+                                                        <span class="badge bg-warning text-dark">DUPLICADO</span>
+                                                        <?php else: ?>
+                                                        <span class="badge bg-danger">REJEITADO</span>
+                                                        <?php endif; ?>
+                                                    </td>
+                                                    <td><?php echo htmlspecialchars($h['data']); ?></td>
+                                                    <td><?php echo htmlspecialchars($h['hora']); ?></td>
+                                                    <td><?php echo htmlspecialchars($h['usuario']); ?></td>
+                                                    <td>
+                                                        <?php if ($h['lote_nome']): ?>
+                                                        <span class="badge bg-primary"><?php echo htmlspecialchars($h['lote_nome']); ?></span>
+                                                        <?php else: ?>
+                                                        <span class="text-muted">-</span>
+                                                        <?php endif; ?>
+                                                    </td>
+                                                </tr>
+                                                <?php endforeach; ?>
+                                            </tbody>
+                                        </table>
+                                    </div>
+                                </td>
+                            </tr>
+                            <?php endif; ?>
                             <?php endforeach; ?>
                         </tbody>
                     </table>
@@ -454,6 +565,22 @@ function leituras_url_sem($chaves) {
 
             menu.addEventListener('click', function (e) {
                 e.stopPropagation();
+            });
+        });
+
+        document.querySelectorAll('.leitura-duplicada-toggle').forEach(function (linha) {
+            function alternar() {
+                var alvo = document.getElementById(linha.dataset.toggleHist);
+                if (!alvo) return;
+                alvo.hidden = !alvo.hidden;
+                linha.classList.toggle('aberta', !alvo.hidden);
+            }
+            linha.addEventListener('click', alternar);
+            linha.addEventListener('keydown', function (e) {
+                if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    alternar();
+                }
             });
         });
     </script>

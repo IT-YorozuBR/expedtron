@@ -13,14 +13,31 @@ if ($lote === null) {
     exit;
 }
 
+// Lote criado a partir de upload de XML pertence a um caminhão (ver
+// upload_xml.php / criar_caminhao()) - placa/motorista/data de expedição são
+// do caminhão, digitados uma única vez para todas as notas dele, então esta
+// tela por-lote não se aplica: desvia para a tela de confirmação do caminhão.
+if ($lote['caminhao_id'] !== null) {
+    header('Location: confirmar_caminhao.php?id=' . $lote['caminhao_id']);
+    exit;
+}
+
 // Editável em 'criado' (1ª confirmação) e 'aguardando_assinatura' (correção
-// antes da assinatura do motorista) - só trava de vez depois de assinado.
-if ($lote['status'] === 'assinado') {
-    $_SESSION['aviso'] = "Este lote já foi assinado e não pode mais ser alterado.";
+// antes da assinatura do motorista) - depois de 'assinado' os dados de
+// expedição já foram conferidos pelo motorista na assinatura dele, então
+// não dá mais para editar aqui (diferente da bipagem em si, que continua
+// editável até 'finalizado' - ver auth.php). EXCEÇÃO: admin pode corrigir um
+// erro de digitação mesmo com o lote já assinado/finalizado (ver
+// editar_dados_lote_admin() em auth.php). Líder comum continua bloqueado.
+$eh_admin_editando_assinado = in_array($lote['status'], ['assinado', 'finalizado'], true) && usuario_e_admin();
+if (in_array($lote['status'], ['assinado', 'finalizado'], true) && !$eh_admin_editando_assinado) {
+    $_SESSION['aviso'] = $lote['status'] === 'finalizado'
+        ? "Este lote já foi finalizado e não pode mais ser alterado."
+        : "Este lote já foi assinado pelo motorista e os dados de expedição não podem mais ser alterados.";
     header('Location: dashboard.php');
     exit;
 }
-$eh_edicao = $lote['status'] === 'aguardando_assinatura';
+$eh_edicao = $lote['status'] === 'aguardando_assinatura' || $eh_admin_editando_assinado;
 
 // Lote de pedido EDI com bipagem ainda insuficiente: não mostra o formulário
 // de confirmação, mostra o progresso esperado x bipado (ver
@@ -31,7 +48,7 @@ $esperado_incompleto = !lote_esperado_completo($lote_id);
 $erro = null;
 
 if (!$esperado_incompleto && $_SERVER['REQUEST_METHOD'] === 'POST') {
-    $resultado = confirmar_dados_lote(
+    $resultado = ($eh_admin_editando_assinado ? 'editar_dados_lote_admin' : 'confirmar_dados_lote')(
         $lote_id,
         usuario_logado(),
         $_POST['placa'] ?? '',
@@ -42,9 +59,11 @@ if (!$esperado_incompleto && $_SERVER['REQUEST_METHOD'] === 'POST') {
     );
 
     if ($resultado === true) {
-        $_SESSION['sucesso'] = $eh_edicao
-            ? "Dados de expedição do lote <strong>" . htmlspecialchars($lote['nome']) . "</strong> atualizados."
-            : "Dados de expedição do lote <strong>" . htmlspecialchars($lote['nome']) . "</strong> confirmados. Agora é só coletar a assinatura do motorista.";
+        $_SESSION['sucesso'] = $eh_admin_editando_assinado
+            ? "Dados de expedição do lote <strong>" . htmlspecialchars($lote['nome']) . "</strong> (já assinado) atualizados como admin."
+            : ($eh_edicao
+                ? "Dados de expedição do lote <strong>" . htmlspecialchars($lote['nome']) . "</strong> atualizados."
+                : "Dados de expedição do lote <strong>" . htmlspecialchars($lote['nome']) . "</strong> confirmados. Agora é só coletar a assinatura do motorista.");
         header('Location: dashboard.php');
         exit;
     }
@@ -114,6 +133,12 @@ if (!$esperado_incompleto && $_SERVER['REQUEST_METHOD'] === 'POST') {
         <?php if ($erro): ?>
         <div class="alert alert-danger">
             <i class="fas fa-exclamation-triangle"></i> <?php echo htmlspecialchars($erro); ?>
+        </div>
+        <?php endif; ?>
+
+        <?php if ($eh_admin_editando_assinado): ?>
+        <div class="alert alert-warning">
+            <i class="fas fa-user-shield"></i> Este lote já foi assinado. Você está editando como <strong>administrador</strong> - a assinatura e o status do lote não são desfeitos, só os dados de placa/motorista/data/nota/volume são corrigidos.
         </div>
         <?php endif; ?>
 

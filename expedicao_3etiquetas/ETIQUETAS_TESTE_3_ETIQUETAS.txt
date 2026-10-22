@@ -1,0 +1,145 @@
+ETIQUETAS DE TESTE - Versão 3 etiquetas (/expedicao_3etiquetas/Expedicao.php)
+==============================================================================
+
+Os seriais abaixo (…9001, …9002 etc.) são inventados e NÃO existem no banco.
+Cada etiqueta só pode ser usada UMA vez com sucesso: para repetir o teste,
+troque o serial. Os testes marcados "bloqueio" não gravam LIBERADO.
+
+Formato: produção = "B81" + PN + serial | expedição = texto livre com o PN |
+peça = PN + serial (ex: 555012708RTBA0057234).
+
+========================================================================
+A) PART NUMBERS COM 3 ETIQUETAS (devem pedir o PASSO 3)
+========================================================================
+
+--- A1) 555012708R - fluxo completo (deve LIBERAR) -----------------------
+Passo 1 (produção):   B81555012708RTBA9001
+Passo 2 (expedição):  EXP-CAIXA-555012708R-LOTEA
+Passo 3 (peça):       555012708RTBA9101
+Esperado: após o passo 2 aparece "AGUARDANDO ETIQUETA DA PEÇA";
+          após o passo 3, "CARGA LIBERADA".
+
+--- A2) 555012027R - fluxo completo (deve LIBERAR) -----------------------
+Passo 1 (produção):   B81555012027RTBA9002
+Passo 2 (expedição):  EXP-CAIXA-555012027R-LOTEA
+Passo 3 (peça):       555012027RTBA9102
+Esperado: igual ao A1.
+
+--- A3) peça de OUTRO part number (bloqueio: REJEITADO) ------------------
+Passo 1 (produção):   B81555012708RTBA9003
+Passo 2 (expedição):  EXP-CAIXA-555012708R-LOTEA
+Passo 3 (peça):       555012027RTBA9103      <- é do 555012027R, não do 555012708R
+Esperado: modal "Etiqueta da peça não confere com o Part Number".
+
+--- A4) mesma etiqueta de peça lida duas vezes (bloqueio: DUPLICADO) -----
+Rode primeiro o A1 inteiro. Depois:
+Passo 1 (produção):   B81555012708RTBA9004
+Passo 2 (expedição):  EXP-CAIXA-555012708R-LOTEA
+Passo 3 (peça):       555012708RTBA9101      <- a mesma usada no A1
+Esperado: aviso "Esta etiqueta da peça já foi bipada anteriormente".
+          A tela continua no passo 3: digite 555012708RTBA9104 e libera.
+
+--- A5) peça igual à etiqueta de produção (bloqueio: DUPLICADO) ----------
+Passo 1 (produção):   B81555012027RTBA9005
+Passo 2 (expedição):  EXP-CAIXA-555012027R-LOTEA
+Passo 3 (peça):       B81555012027RTBA9005   <- repete a de produção
+Esperado: aviso de etiqueta repetida; permanece no passo 3.
+
+--- A6) etiqueta de produção repetida (bloqueio no passo 1) --------------
+Depois do A2 concluído:
+Passo 1 (produção):   B81555012027RTBA9002   <- já liberada no A2
+Esperado: "Esta etiqueta de produção já foi bipada e liberada".
+
+========================================================================
+A-bis) OS OUTROS 2 PART NUMBERS COM 3 ETIQUETAS (555119496R e 555119263R)
+========================================================================
+
+--- C1) 555119496R - fluxo completo (deve LIBERAR) -----------------------
+Passo 1 (produção):   B81555119496RTBA9301
+Passo 2 (expedição):  EXP-CAIXA-555119496R-LOTEA
+Passo 3 (peça):       555119496RTBA9401
+Esperado: "AGUARDANDO ETIQUETA DA PEÇA" e depois "CARGA LIBERADA".
+
+--- C2) 555119263R - fluxo completo (deve LIBERAR) -----------------------
+Passo 1 (produção):   B81555119263RTBA9302
+Passo 2 (expedição):  EXP-CAIXA-555119263R-LOTEA
+Passo 3 (peça):       555119263RTBA9402
+Esperado: igual ao C1.
+
+--- C3) peça de OUTRO part number (bloqueio: REJEITADO) ------------------
+Passo 1 (produção):   B81555119496RTBA9303
+Passo 2 (expedição):  EXP-CAIXA-555119496R-LOTEA
+Passo 3 (peça):       555119263RTBA9403      <- é do 555119263R
+Esperado: modal "Etiqueta da peça não confere com o Part Number".
+
+--- C4) mesma etiqueta de peça lida duas vezes (bloqueio: DUPLICADO) -----
+Rode primeiro o C2 inteiro. Depois:
+Passo 1 (produção):   B81555119263RTBA9304
+Passo 2 (expedição):  EXP-CAIXA-555119263R-LOTEA
+Passo 3 (peça):       555119263RTBA9402      <- a mesma usada no C2
+Esperado: aviso de etiqueta repetida; permanece no passo 3
+          (digite 555119263RTBA9404 e libera).
+
+--- C5) peça do 555012708R num PN de outro grupo (bloqueio: REJEITADO) ---
+Passo 1 (produção):   B81555119263RTBA9305
+Passo 2 (expedição):  EXP-CAIXA-555119263R-LOTEA
+Passo 3 (peça):       555012708RTBA9105
+Esperado: rejeita (PN da peça diferente do esperado).
+
+========================================================================
+B) PART NUMBERS SEM RELAÇÃO (NÃO devem pedir o passo 3)
+========================================================================
+Fluxo normal de 2 passos; devem dar "CARGA LIBERADA" logo após o passo 2.
+
+--- B1) 544010169R (Renault) ---------------------------------------------
+Passo 1 (produção):   B81544010169RTBA9201
+Passo 2 (expedição):  EXP-CAIXA-544010169R-LOTEA
+
+--- B2) 544013837R (Renault) ---------------------------------------------
+Passo 1 (produção):   B81544013837RTBA9202
+Passo 2 (expedição):  EXP-CAIXA-544013837R-LOTEA
+
+--- B3) 54401V206AY (Yorozu) ---------------------------------------------
+Passo 1 (produção):   B6A54401V206AYTBA9203
+Passo 2 (expedição):  EXP-CAIXA-54401V206AY-LOTEA
+
+--- B4) PN parecido, mas diferente (555012709R) - não pode pedir passo 3 -
+Passo 1 (produção):   B81555012709RTBA9204
+Passo 2 (expedição):  EXP-CAIXA-555012709R-LOTEA
+
+--- B5) expedição errada (bloqueio: REJEITADO, como na versão original) --
+Passo 1 (produção):   B81544010169RTBA9205
+Passo 2 (expedição):  EXP-CAIXA-999999999R-LOTEA
+Esperado: "Part Number NÃO encontrado na etiqueta de expedição".
+
+========================================================================
+D) MAIS PART NUMBERS QUE NÃO PRECISAM DA PEÇA (fluxo de 2 passos)
+========================================================================
+Todos devem dar "CARGA LIBERADA" logo após o passo 2, sem aparecer o Passo 3.
+
+--- D1) 544018158R (Renault) ---------------------------------------------
+Passo 1 (produção):   B81544018158RTBA9501
+Passo 2 (expedição):  EXP-CAIXA-544018158R-LOTEA
+
+--- D2) 545003610R (Renault) ---------------------------------------------
+Passo 1 (produção):   B81545003610RTBA9502
+Passo 2 (expedição):  EXP-CAIXA-545003610R-LOTEA
+
+--- D3) 545005RA0D (Nissan) ----------------------------------------------
+Passo 1 (produção):   B7C545005RA0DTBA9503
+Passo 2 (expedição):  EXP-CAIXA-545005RA0D-LOTEA
+
+--- D4) 55511Y163AY (Yorozu, fluxo Colômbia) - expedição traz o Renault ---
+Passo 1 (produção):   B6A55511Y163AYTBA9504
+Passo 2 (expedição):  EXP-CAIXA-555103574R-LOTEA
+Esperado: libera com selo COLÔMBIA, sem passo 3 (555103574R não está na lista).
+
+--- D5) 758258276R (Renault, fluxo Colômbia) - expedição traz o Yorozu ---
+Passo 1 (produção):   B81758258276RTBA9505
+Passo 2 (expedição):  EXP-CAIXA-54401V206AY-LOTEA
+Esperado: pode liberar ou rejeitar conforme o mapa de equivalência da
+          planilha; o que importa aqui é NÃO aparecer o passo 3.
+
+Obs.: as bipagens de teste ficam gravadas em ValidacaoPN.db (use um banco de
+teste ou apague depois: DELETE FROM validacoes WHERE etiqueta_producao LIKE
+'%TBA9%' OR etiqueta_peca LIKE '%TBA9%';).

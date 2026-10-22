@@ -231,6 +231,42 @@ Formato atual do badge de "Part Number Produção" para linha/grupo Colômbia
 - Arquivo de teste: `ETIQUETAS_TESTE_LIMITE_CARACTERES.txt`
   (PN `TESTE1234R`, o de 48 chars deve bloquear).
 
+### `Expedicao.php` — etiqueta de terceiros (formato com `|`)
+Fabricante terceiro que só passa pela empresa e é enviado direto. A etiqueta
+vale como etiqueta de **produção** (passo 1). Exemplo:
+`|552867LR0B|100.00|L19063|SEQ:242423|1|000038`.
+- `extrair_part_number_etiqueta_terceiros($etiqueta)`: regex estrita
+  `|PN|qtd|lote|SEQ:n|n|n` (`|` inicial/final opcional). Só aceita os PNs da
+  constante `PARTNUMBERS_ETIQUETA_TERCEIROS` (`552867LR0B`, `552877LR0B`);
+  para liberar outro PN, acrescentar nessa lista. Retorna o PN ou `false`.
+- `extrair_part_number_etiqueta_producao()` consulta essa função primeiro.
+- Essas etiquetas têm ~46 caracteres, então **ficam isentas** do bloqueio
+  `strlen > 32` de `etiqueta_producao_fora_do_padrao()` — só se casarem com o
+  formato estrito.
+- O código completo (com `SEQ`) é único por peça: checagem de duplicidade e
+  índice único funcionam normalmente. Expedição valida o PN contido no código
+  bipado, como nas demais (premissa: a etiqueta de expedição traz o PN).
+- Testado só a função de extração; fluxo completo não foi exercitado.
+
+### `Expedicao.php` — exportação Excel com nota e horário da expedição
+`gerar_relatorio_exportacao()` agora faz `LEFT JOIN lotes` em `validacoes`.
+- Aba de bipagens: novas colunas **Nº da Nota**, **Dia da Expedição** e
+  **Horário da Expedição** (após "Lote"). Horário = `substr(assinado_em, 11, 8)`.
+- Aba de lotes: novas colunas **Horário da Expedição** e **Nº da Nota**.
+- Sem lote / sem dado → `-`.
+
+### Etiqueta dupla com "permitir duplicadas" (`Expedicao.php`)
+Na raiz, a checagem "etiqueta já liberada" também vale para PN de etiqueta
+dupla, e o código dessas linhas fica em `etiqueta_producao` (fora do índice
+único). Essa mudança **não** está na versão de `para_producao/`.
+
+### Pastas de deploy parcial
+- `expedicao.php antigo/Expedicao.php` — cópia de 05/10, estado anterior.
+- `para_producao/expedicao.php` — o `Expedicao.php` de 05/10 + **só** etiqueta de
+  terceiros + colunas do Excel (sem as mudanças de etiqueta dupla acima).
+  Em produção o arquivo se chama `Expedicao.php` (E maiúsculo, Apache/Linux
+  diferencia) — renomear ao enviar.
+
 ### `codigos_equivalencia.php` — `pn_exibicao_lote()`
 Antes retornava só `['part_number' => <Yorozu>, 'eh_colombia' => bool]` e
 decidia o Yorozu olhando só `part_number1`. Agora separa Yorozu × Renault

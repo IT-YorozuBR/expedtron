@@ -20,6 +20,49 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'criar
     }
 }
 
+// Ocultar bipagens selecionadas da criação de lote: só admin (ver
+// definir_elegibilidade_lote em auth.php). Não exclui as bipagens, só tira
+// elas desta tela - reaproveita os mesmos checkboxes usados para criar lote.
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'ocultar_bipagens') {
+    if (!usuario_e_admin()) {
+        $erro = "Apenas administradores podem ocultar bipagens da criação de lote.";
+    } else {
+        $ids = $_POST['ids'] ?? [];
+        if (empty($ids)) {
+            $erro = "Nenhuma bipagem selecionada.";
+        } else {
+            $qtd_ok = 0;
+            foreach ($ids as $id) {
+                if (definir_elegibilidade_lote((int)$id, false, usuario_logado()) === true) {
+                    $qtd_ok++;
+                }
+            }
+            $sucesso = "$qtd_ok bipagem(ns) ocultada(s) da criação de lote.";
+        }
+    }
+}
+
+// Desocultar (reincluir) bipagens selecionadas na seção "Ocultas" desta
+// mesma tela: só admin.
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'desocultar_bipagens') {
+    if (!usuario_e_admin()) {
+        $erro = "Apenas administradores podem reincluir bipagens na criação de lote.";
+    } else {
+        $ids = $_POST['ids'] ?? [];
+        if (empty($ids)) {
+            $erro = "Nenhuma bipagem selecionada.";
+        } else {
+            $qtd_ok = 0;
+            foreach ($ids as $id) {
+                if (definir_elegibilidade_lote((int)$id, true, usuario_logado()) === true) {
+                    $qtd_ok++;
+                }
+            }
+            $sucesso = "$qtd_ok bipagem(ns) reincluída(s) - voltam a aparecer na lista principal acima.";
+        }
+    }
+}
+
 // Só bipagens LIBERADAS entram em lote - as REJEITADAS não representam
 // carga expedida e não devem aparecer aqui nem poder ser agrupadas. Também
 // exclui bipagens não elegíveis (ver coluna 'elegivel_lote' em Expedicao.php)
@@ -47,6 +90,18 @@ $total_grupos_livres = count($grupos_livres);
 $opcoes_tamanho_pagina = [25, 50, 100, 300];
 $pg = paginacao_calcular($total_grupos_livres, $opcoes_tamanho_pagina, 50);
 $grupos_livres_pagina = array_slice($grupos_livres, $pg['offset'], $pg['tamanho_pagina'], true);
+
+// Bipagens ocultadas manualmente da criação de lote (elegivel_lote = 0) -
+// só carregada/exibida para admin, agrupada do mesmo jeito que as livres,
+// pra poder desocultar em bloco simetricamente a como foram ocultadas.
+$grupos_ocultas = [];
+$total_ocultas = 0;
+if (usuario_e_admin()) {
+    $stmt_ocultas_todas = $conn->query("SELECT * FROM validacoes WHERE lote_nome IS NULL AND resultado = 'LIBERADO' AND elegivel_lote = 0 ORDER BY id DESC");
+    $bipagens_ocultas_todas = $stmt_ocultas_todas->fetchAll(PDO::FETCH_ASSOC);
+    $total_ocultas = count($bipagens_ocultas_todas);
+    $grupos_ocultas = agrupar_por_part_number($bipagens_ocultas_todas);
+}
 ?>
 <!DOCTYPE html>
 <html lang="pt-BR">
@@ -150,8 +205,6 @@ $grupos_livres_pagina = array_slice($grupos_livres, $pg['offset'], $pg['tamanho_
         <?php paginacao_html($pg['pagina_atual'], $pg['total_paginas'], $pg['tamanho_pagina'], $opcoes_tamanho_pagina); ?>
 
         <form method="POST" action="" id="formCriarLote">
-            <input type="hidden" name="action" value="criar_lote">
-
             <div class="barra-acoes d-flex justify-content-between align-items-center flex-wrap gap-2">
                 <div class="form-check">
                     <input type="checkbox" class="form-check-input" id="selecionarTodos">
@@ -159,7 +212,12 @@ $grupos_livres_pagina = array_slice($grupos_livres, $pg['offset'], $pg['tamanho_
                 </div>
                 <div>
                     <span class="badge bg-secondary" id="contadorSelecionados">0 selecionada(s)</span>
-                    <button type="submit" class="btn btn-primary" id="btnCriarLote" disabled>
+                    <?php if (usuario_e_admin()): ?>
+                    <button type="submit" name="action" value="ocultar_bipagens" class="btn btn-outline-danger" id="btnOcultarBipagens" disabled title="Tira as bipagens selecionadas desta tela sem excluí-las - podem ser reincluídas depois em Leituras">
+                        <i class="fas fa-eye-slash"></i> Ocultar da Criação de Lote
+                    </button>
+                    <?php endif; ?>
+                    <button type="submit" name="action" value="criar_lote" class="btn btn-primary" id="btnCriarLote" disabled>
                         <i class="fas fa-box-open"></i> Criar Lote
                     </button>
                 </div>
@@ -183,14 +241,16 @@ $grupos_livres_pagina = array_slice($grupos_livres, $pg['offset'], $pg['tamanho_
                 return $html;
             }
 
-            // Renderiza a linha de UMA bipagem livre (checkbox + dados), reaproveitado
-            // dentro de cada grupo expandido.
-            function lotes_renderizar_linha($b, $mapa_equivalencia) {
+            // Renderiza a linha de UMA bipagem (checkbox + dados), reaproveitado dentro
+            // de cada grupo expandido. $classe_checkbox diferencia a tabela de livres
+            // ('chk-bipagem') da tabela de ocultas ('chk-bipagem-oculta'), que têm
+            // formulários e contadores JS independentes na mesma página.
+            function lotes_renderizar_linha($b, $mapa_equivalencia, $classe_checkbox = 'chk-bipagem') {
                 $identificacao_yorozu = identificar_part_number_yorozu($b['part_number1'], $b['part_number2']);
                 ?>
                 <tr>
                     <td>
-                        <input type="checkbox" class="form-check-input chk-bipagem" name="ids[]" value="<?php echo (int)$b['id']; ?>">
+                        <input type="checkbox" class="form-check-input <?php echo $classe_checkbox; ?>" name="ids[]" value="<?php echo (int)$b['id']; ?>">
                     </td>
                     <td><?php echo (int)$b['id']; ?></td>
                     <td>
@@ -282,6 +342,78 @@ $grupos_livres_pagina = array_slice($grupos_livres, $pg['offset'], $pg['tamanho_
         </form>
 
         <?php paginacao_html($pg['pagina_atual'], $pg['total_paginas'], $pg['tamanho_pagina'], $opcoes_tamanho_pagina); ?>
+
+        <?php if (usuario_e_admin() && $total_ocultas > 0): ?>
+        <form method="POST" action="" id="formDesocultarBipagens" class="mt-4">
+            <div class="barra-acoes d-flex justify-content-between align-items-center flex-wrap gap-2">
+                <div class="form-check">
+                    <input type="checkbox" class="form-check-input" id="selecionarTodosOcultas">
+                    <label class="form-check-label fw-bold" for="selecionarTodosOcultas">Selecionar Todas (ocultas)</label>
+                </div>
+                <div>
+                    <span class="badge bg-secondary" id="contadorSelecionadosOcultas">0 selecionada(s)</span>
+                    <button type="submit" name="action" value="desocultar_bipagens" class="btn btn-outline-success" id="btnDesocultarBipagens" disabled title="Traz de volta as bipagens selecionadas para a lista de criação de lote">
+                        <i class="fas fa-eye"></i> Desocultar
+                    </button>
+                </div>
+            </div>
+
+            <div class="card border-danger">
+                <div class="card-header fw-bold text-danger">
+                    <i class="fas fa-eye-slash"></i> Bipagens Ocultas da Criação de Lote, agrupadas por Part Number (<?php echo count($grupos_ocultas); ?> part number(s), <?php echo $total_ocultas; ?> bipagem(ns) no total)
+                </div>
+                <div class="card-body p-0">
+                    <div class="table-responsive">
+                        <table class="table mb-0">
+                            <thead>
+                                <tr>
+                                    <th></th>
+                                    <th>ID</th>
+                                    <th>Part Number Produção</th>
+                                    <th>Part Number Expedição</th>
+                                    <th>Resultado</th>
+                                    <th>Descrição</th>
+                                    <th>Cliente</th>
+                                    <th>Data</th>
+                                    <th>Hora</th>
+                                    <th>Usuário</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                <?php foreach ($grupos_ocultas as $pn_grupo => $linhas_grupo): ?>
+                                <?php $slug_grupo = 'grupo-oculta-' . md5($pn_grupo); ?>
+                                <?php $primeira_linha_grupo = reset($linhas_grupo); ?>
+                                <tr class="grupo-header">
+                                    <td>
+                                        <input type="checkbox" class="form-check-input chk-grupo-oculta" title="Selecionar todas as bipagens deste part number" data-grupo="<?php echo $slug_grupo; ?>">
+                                    </td>
+                                    <td colspan="9" role="button" data-bs-toggle="collapse" data-bs-target="#<?php echo $slug_grupo; ?>" aria-expanded="false" aria-controls="<?php echo $slug_grupo; ?>">
+                                        <i class="fas fa-chevron-right grupo-toggle-icon"></i>
+                                        <?php echo lotes_badge_pn_producao($pn_grupo, $primeira_linha_grupo['part_number2'] ?? '', $mapa_equivalencia, 'bg-dark fs-6'); ?>
+                                        <span class="badge bg-secondary"><?php echo count($linhas_grupo); ?> bipagem(ns)</span>
+                                    </td>
+                                </tr>
+                                <tr>
+                                    <td colspan="10" class="p-0 border-0">
+                                        <div class="collapse" id="<?php echo $slug_grupo; ?>">
+                                            <table class="table table-striped table-sm mb-0 grupo-subtabela">
+                                                <tbody>
+                                                    <?php foreach ($linhas_grupo as $b): ?>
+                                                    <?php lotes_renderizar_linha($b, $mapa_equivalencia, 'chk-bipagem-oculta'); ?>
+                                                    <?php endforeach; ?>
+                                                </tbody>
+                                            </table>
+                                        </div>
+                                    </td>
+                                </tr>
+                                <?php endforeach; ?>
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+            </div>
+        </form>
+        <?php endif; ?>
     </div>
 
     <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.1.3/dist/js/bootstrap.bundle.min.js"></script>
@@ -291,11 +423,15 @@ $grupos_livres_pagina = array_slice($grupos_livres, $pg['offset'], $pg['tamanho_
         const checkboxesGrupo = document.querySelectorAll('.chk-grupo');
         const contador = document.getElementById('contadorSelecionados');
         const btnCriarLote = document.getElementById('btnCriarLote');
+        const btnOcultarBipagens = document.getElementById('btnOcultarBipagens');
 
         function atualizarContador() {
             const marcados = document.querySelectorAll('.chk-bipagem:checked').length;
             contador.textContent = marcados + ' selecionada(s)';
             btnCriarLote.disabled = marcados === 0;
+            if (btnOcultarBipagens) {
+                btnOcultarBipagens.disabled = marcados === 0;
+            }
         }
 
         checkboxTodos?.addEventListener('change', function() {
@@ -317,11 +453,55 @@ $grupos_livres_pagina = array_slice($grupos_livres, $pg['offset'], $pg['tamanho_
 
         document.getElementById('formCriarLote').addEventListener('submit', function(e) {
             const marcados = document.querySelectorAll('.chk-bipagem:checked').length;
+            const acao = e.submitter ? e.submitter.value : 'criar_lote';
             if (marcados === 0) {
                 e.preventDefault();
                 return;
             }
-            if (!confirm('Criar lote com ' + marcados + ' bipagem(ns) selecionada(s)?')) {
+            const mensagem = acao === 'ocultar_bipagens'
+                ? 'Ocultar ' + marcados + ' bipagem(ns) selecionada(s) da criação de lote?\n\nElas NÃO serão excluídas - só deixam de aparecer na lista acima. Podem ser desocultadas depois na seção "Bipagens Ocultas" desta mesma tela.'
+                : 'Criar lote com ' + marcados + ' bipagem(ns) selecionada(s)?';
+            if (!confirm(mensagem)) {
+                e.preventDefault();
+            }
+        });
+
+        // Seção "Bipagens Ocultas" - mesma lógica de seleção/contagem acima,
+        // só que com checkboxes/form independentes (evita marcar junto com a
+        // lista de livres).
+        const checkboxTodosOcultas = document.getElementById('selecionarTodosOcultas');
+        const checkboxesBipagensOcultas = document.querySelectorAll('.chk-bipagem-oculta');
+        const checkboxesGrupoOcultas = document.querySelectorAll('.chk-grupo-oculta');
+        const contadorOcultas = document.getElementById('contadorSelecionadosOcultas');
+        const btnDesocultarBipagens = document.getElementById('btnDesocultarBipagens');
+
+        function atualizarContadorOcultas() {
+            const marcados = document.querySelectorAll('.chk-bipagem-oculta:checked').length;
+            contadorOcultas.textContent = marcados + ' selecionada(s)';
+            btnDesocultarBipagens.disabled = marcados === 0;
+        }
+
+        checkboxTodosOcultas?.addEventListener('change', function() {
+            checkboxesBipagensOcultas.forEach(chk => chk.checked = checkboxTodosOcultas.checked);
+            checkboxesGrupoOcultas.forEach(chk => chk.checked = checkboxTodosOcultas.checked);
+            atualizarContadorOcultas();
+        });
+
+        checkboxesBipagensOcultas.forEach(chk => chk.addEventListener('change', atualizarContadorOcultas));
+
+        checkboxesGrupoOcultas.forEach(chkGrupo => chkGrupo.addEventListener('change', function() {
+            const container = document.getElementById(chkGrupo.dataset.grupo);
+            container?.querySelectorAll('.chk-bipagem-oculta').forEach(chk => chk.checked = chkGrupo.checked);
+            atualizarContadorOcultas();
+        }));
+
+        document.getElementById('formDesocultarBipagens')?.addEventListener('submit', function(e) {
+            const marcados = document.querySelectorAll('.chk-bipagem-oculta:checked').length;
+            if (marcados === 0) {
+                e.preventDefault();
+                return;
+            }
+            if (!confirm('Desocultar ' + marcados + ' bipagem(ns) selecionada(s)? Elas voltam a aparecer na lista de criação de lote acima.')) {
                 e.preventDefault();
             }
         });

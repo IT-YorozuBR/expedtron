@@ -1,0 +1,53 @@
+ETIQUETAS DE TESTE - FORMATO TERCEIROS (com "|")
+=================================================
+Passo 1: bipar a etiqueta de PRODUÇÃO. Passo 2: bipar a de EXPEDIÇÃO
+(qualquer código que contenha o part number esperado).
+
+--- DEVEM SER ACEITAS (passo 1) ---
+|552867LR0B|100.00|L19063|SEQ:242423|1|000038
+|552867LR0B|100.00|L19063|SEQ:242424|1|000038
+|552877LR0B|100.00|L19065|SEQ:242433|1|000038
+|552877LR0B|100.00|L19065|SEQ:242434|1|000038
+552867LR0B|100.00|L19063|SEQ:242425|1|000038        (sem o "|" inicial)
+
+--- ETIQUETAS DE EXPEDIÇÃO PARA O PASSO 2 ---
+Para PN 552867LR0B (deve LIBERAR):   EXP552867LR0B100
+Para PN 552877LR0B (deve LIBERAR):   EXP552877LR0B100
+PN trocado (deve REJEITAR): bipar produção 552867LR0B e expedição EXP552877LR0B100
+
+--- DEVEM SER RECUSADAS ---
+Part number não permitido:
+|552999LR0B|100.00|L19063|SEQ:242499|1|000038
+
+Duas etiquetas coladas no mesmo bipe (longa demais):
+|552867LR0B|100.00|L19063|SEQ:242426|1|000038|552867LR0B|100.00|L19063|SEQ:242427|1|000038
+
+Formato quebrado (falta o campo SEQ):
+|552867LR0B|100.00|L19063|242428|1|000038
+
+--- DUPLICIDADE ---
+Depois de LIBERAR a |552867LR0B|...|SEQ:242423|..., bipar a MESMA de novo
+no passo 1: deve bloquear ("já foi bipada e liberada").
+
+ATENÇÃO: cada bipagem LIBERADA suja o ValidacaoPN.db (versionado no git).
+Anote os ids inseridos para limpar depois.
+
+=================================================
+ETIQUETAS NORMAIS PARA TESTAR JUNTO (seriais novos, ainda não usados)
+=================================================
+Misturar com as de terceiros no mesmo lote para ver tudo convivendo.
+
+--- Yorozu (PN termina em AY) ---
+Peça 1  Produção:  B6A54401V206AY8M0095001   Expedição: EXP-CAIXA-54401V206AY-LOTET
+Peça 2  Produção:  B6A54401V206AY8M0095002   Expedição: EXP-CAIXA-54401V206AY-LOTET
+Peça 3  Produção:  B6A54401V206AY8M0095003   Expedição: EXP-CAIXA-54401V206AY-LOTET
+
+--- Renault (PN termina em R) - cai no fluxo Colômbia ---
+Peça 1  Produção:  B81758258276R8M0095004    Expedição: EXP-CAIXA-54401V206AY-LOTET
+Peça 2  Produção:  B81758258276R8M0095005    Expedição: EXP-CAIXA-54401V206AY-LOTET
+
+--- Fora do padrão (deve bloquear, > 32 caracteres) ---
+Produção:  B6A54401V206AY8M0095006B6A54401V206AY8M0095007
+
+Obs: se algum serial já existir no banco, vai bloquear como duplicado;
+troque os últimos dígitos.

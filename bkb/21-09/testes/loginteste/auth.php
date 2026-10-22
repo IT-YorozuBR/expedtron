@@ -1,0 +1,324 @@
+<?php
+// ===== AUTENTICAÇÃO E CONTROLE DE ACESSO =====
+// Arquivo compartilhado por login.php, logout.php, usuarios.php e pela
+// tela principal de expedição. Cria a tabela de usuários (se necessário)
+// e fornece funções de sessão/permissão.
+
+if (session_status() === PHP_SESSION_NONE) {
+    session_start();
+}
+
+define('DB_FILE_AUTH', __DIR__ . '/ValidacaoPN.db');
+
+function get_auth_conn() {
+    static $conn = null;
+    if ($conn !== null) {
+        return $conn;
+    }
+    $conn = new PDO("sqlite:" . DB_FILE_AUTH);
+    $conn->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
+
+    $conn->exec("CREATE TABLE IF NOT EXISTS usuarios (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        usuario TEXT UNIQUE NOT NULL,
+        senha_hash TEXT NOT NULL,
+        is_admin INTEGER NOT NULL DEFAULT 0,
+        criado_em TEXT NOT NULL
+    )");
+
+    // Cria o usuário admin padrão na primeira execução (se a tabela estiver vazia)
+    $total = $conn->query("SELECT COUNT(*) FROM usuarios")->fetchColumn();
+    if ($total == 0) {
+        $stmt = $conn->prepare("INSERT INTO usuarios (usuario, senha_hash, is_admin, criado_em) VALUES (?, ?, 1, ?)");
+        $stmt->execute(['admin', password_hash('admin123', PASSWORD_DEFAULT), date('Y-m-d H:i:s')]);
+    }
+
+    // Garante que a tabela de validações (bipagens) existe, mesmo que este
+    // arquivo seja carregado antes de Expedicao.php, e que ela tenha a
+    // coluna de lote.
+    $conn->exec("CREATE TABLE IF NOT EXISTS validacoes (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        part_number1 TEXT,
+        part_number2 TEXT,
+        resultado TEXT,
+        data TEXT,
+        hora TEXT,
+        usuario TEXT,
+        codigo_expedicao TEXT,
+        lote_nome TEXT
+    )");
+    $colunas_validacoes = $conn->query("PRAGMA table_info(validacoes)")->fetchAll(PDO::FETCH_ASSOC);
+    $tem_lote_nome = false;
+    foreach ($colunas_validacoes as $coluna) {
+        if ($coluna['name'] === 'lote_nome') {
+            $tem_lote_nome = true;
+            break;
+        }
+    }
+    if (!$tem_lote_nome) {
+        $conn->exec("ALTER TABLE validacoes ADD COLUMN lote_nome TEXT");
+    }
+
+    $conn->exec("CREATE TABLE IF NOT EXISTS lotes (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        nome TEXT UNIQUE NOT NULL,
+        criado_em TEXT NOT NULL,
+        usuario TEXT NOT NULL
+    )");
+
+    // Colunas do fluxo de confirmação/assinatura (ver FLUXO_LOTES.md), adicionadas
+    // incrementalmente caso o banco já exista sem elas.
+    $colunas_lotes = $conn->query("PRAGMA table_info(lotes)")->fetchAll(PDO::FETCH_ASSOC);
+    $nomes_colunas_lotes = array_column($colunas_lotes, 'name');
+    $colunas_lotes_novas = [
+        'status' => "TEXT NOT NULL DEFAULT 'criado'",
+        'placa' => "TEXT",
+        'motorista' => "TEXT",
+        'data_expedicao' => "TEXT",
+        'volume' => "TEXT",
+        'confirmado_por' => "TEXT",
+        'confirmado_em' => "TEXT",
+        'assinatura_nome' => "TEXT",
+        'assinatura_imagem' => "TEXT",
+        'assinado_por' => "TEXT",
+        'assinado_em' => "TEXT",
+    ];
+    foreach ($colunas_lotes_novas as $nome_coluna => $definicao) {
+        if (!in_array($nome_coluna, $nomes_colunas_lotes, true)) {
+            $conn->exec("ALTER TABLE lotes ADD COLUMN $nome_coluna $definicao");
+        }
+    }
+
+    // Log de movimentações: registra cada mudança de status de um lote e
+    // qual usuário a realizou, para rastreabilidade completa (FLUXO_LOTES.md).
+    $conn->exec("CREATE TABLE IF NOT EXISTS lote_movimentacoes (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        lote_id INTEGER NOT NULL,
+        acao TEXT NOT NULL,
+        usuario TEXT NOT NULL,
+        data_hora TEXT NOT NULL
+    )");
+
+    // Logs do sistema (antes gravados em arquivo texto - migrado para o banco
+    // para permitir paginação/busca sem precisar carregar tudo na memória).
+    $conn->exec("CREATE TABLE IF NOT EXISTS logs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        nivel TEXT NOT NULL,
+        mensagem TEXT NOT NULL,
+        data_hora TEXT NOT NULL
+    )");
+
+    return $conn;
+}
+
+function usuario_logado() {
+    return $_SESSION['usuario'] ?? null;
+}
+
+function usuario_e_admin() {
+    return !empty($_SESSION['is_admin']);
+}
+
+function exigir_login() {
+    if (!usuario_logado()) {
+        header('Location: login.php');
+        exit;
+    }
+}
+
+function exigir_admin() {
+    exigir_login();
+    if (!usuario_e_admin()) {
+        header('Location: Expedicao.php');
+        exit;
+    }
+}
+
+// Retorna o usuário (array) em caso de sucesso, ou false se credenciais inválidas
+function autenticar($usuario, $senha) {
+    $conn = get_auth_conn();
+    $stmt = $conn->prepare("SELECT * FROM usuarios WHERE usuario = ?");
+    $stmt->execute([$usuario]);
+    $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+    if ($row && password_verify($senha, $row['senha_hash'])) {
+        return $row;
+    }
+    return false;
+}
+
+// Cria um novo usuário. Retorna true em caso de sucesso, ou uma string com o erro.
+function criar_usuario($usuario, $senha, $is_admin = 0) {
+    $usuario = trim($usuario);
+
+    if ($usuario === '' || $senha === '') {
+        return "Usuário e senha são obrigatórios.";
+    }
+    if (strlen($senha) < 6) {
+        return "A senha deve ter no mínimo 6 caracteres.";
+    }
+
+    $conn = get_auth_conn();
+    $stmt = $conn->prepare("SELECT COUNT(*) FROM usuarios WHERE usuario = ?");
+    $stmt->execute([$usuario]);
+    if ($stmt->fetchColumn() > 0) {
+        return "Já existe um usuário com esse nome.";
+    }
+
+    $stmt = $conn->prepare("INSERT INTO usuarios (usuario, senha_hash, is_admin, criado_em) VALUES (?, ?, ?, ?)");
+    $stmt->execute([$usuario, password_hash($senha, PASSWORD_DEFAULT), $is_admin ? 1 : 0, date('Y-m-d H:i:s')]);
+
+    return true;
+}
+
+// Altera a senha de um usuário pelo id. Retorna true em caso de sucesso, ou uma string com o erro.
+function alterar_senha($id, $nova_senha) {
+    if (strlen($nova_senha) < 6) {
+        return "A senha deve ter no mínimo 6 caracteres.";
+    }
+
+    $conn = get_auth_conn();
+    $stmt = $conn->prepare("SELECT COUNT(*) FROM usuarios WHERE id = ?");
+    $stmt->execute([$id]);
+    if ($stmt->fetchColumn() == 0) {
+        return "Usuário não encontrado.";
+    }
+
+    $stmt = $conn->prepare("UPDATE usuarios SET senha_hash = ? WHERE id = ?");
+    $stmt->execute([password_hash($nova_senha, PASSWORD_DEFAULT), $id]);
+
+    return true;
+}
+
+// Cria um lote com as bipagens (validações) informadas por id.
+// Nome único no formato ddmmyy-hhmm; se já existir nesse minuto, recebe um sufixo -2, -3...
+// Retorna ['nome' => ..., 'criado_em' => ...] em caso de sucesso, ou uma string com o erro.
+function criar_lote(array $ids, $usuario) {
+    $ids = array_values(array_unique(array_map('intval', $ids)));
+    $ids = array_filter($ids, function ($id) { return $id > 0; });
+
+    if (empty($ids)) {
+        return "Nenhuma bipagem selecionada.";
+    }
+
+    $conn = get_auth_conn();
+
+    $base = date('dmy') . '-' . date('Hi');
+    $nome = $base;
+    $stmt_existe = $conn->prepare("SELECT COUNT(*) FROM lotes WHERE nome = ?");
+    $sufixo = 2;
+    while (true) {
+        $stmt_existe->execute([$nome]);
+        if ($stmt_existe->fetchColumn() == 0) {
+            break;
+        }
+        $nome = $base . '-' . $sufixo;
+        $sufixo++;
+    }
+
+    $criado_em = date('Y-m-d H:i:s');
+
+    $conn->beginTransaction();
+    try {
+        $stmt = $conn->prepare("INSERT INTO lotes (nome, criado_em, usuario, status) VALUES (?, ?, ?, 'criado')");
+        $stmt->execute([$nome, $criado_em, $usuario]);
+        $lote_id = (int)$conn->lastInsertId();
+
+        // Só bipagens LIBERADAS podem entrar em um lote, mesmo que o id de
+        // uma rejeitada seja enviado manualmente na requisição.
+        $placeholders = implode(',', array_fill(0, count($ids), '?'));
+        $stmt = $conn->prepare("UPDATE validacoes SET lote_nome = ? WHERE id IN ($placeholders) AND lote_nome IS NULL AND resultado = 'LIBERADO'");
+        $stmt->execute(array_merge([$nome], $ids));
+
+        registrar_movimentacao_lote($lote_id, 'criado', $usuario, $conn);
+
+        $conn->commit();
+    } catch (PDOException $e) {
+        $conn->rollBack();
+        return "Erro ao criar o lote. Tente novamente.";
+    }
+
+    return ['id' => $lote_id, 'nome' => $nome, 'criado_em' => $criado_em];
+}
+
+// Registra uma movimentação (mudança de status) de um lote, para o log de
+// rastreabilidade. Aceita uma conexão opcional para poder ser chamada de
+// dentro de uma transação já aberta por outra função.
+function registrar_movimentacao_lote($lote_id, $acao, $usuario, $conn = null) {
+    $conn = $conn ?? get_auth_conn();
+    $stmt = $conn->prepare("INSERT INTO lote_movimentacoes (lote_id, acao, usuario, data_hora) VALUES (?, ?, ?, ?)");
+    $stmt->execute([$lote_id, $acao, $usuario, date('Y-m-d H:i:s')]);
+}
+
+// Confirma os dados de expedição de um lote (placa, motorista, data, volume).
+// Qualquer usuário logado pode fazer isso, não precisa ser quem criou o lote.
+// Retorna true em caso de sucesso, ou uma string com o erro.
+function confirmar_dados_lote($lote_id, $usuario, $placa, $motorista, $data_expedicao, $volume) {
+    $placa = trim($placa);
+    $motorista = trim($motorista);
+    $data_expedicao = trim($data_expedicao);
+    $volume = trim($volume);
+
+    if ($placa === '' || $motorista === '' || $data_expedicao === '' || $volume === '') {
+        return "Preencha placa, motorista, data de expedição e volume carregado.";
+    }
+
+    $conn = get_auth_conn();
+    $confirmado_em = date('Y-m-d H:i:s');
+
+    $stmt = $conn->prepare("
+        UPDATE lotes
+        SET status = 'aguardando_assinatura', placa = ?, motorista = ?, data_expedicao = ?, volume = ?,
+            confirmado_por = ?, confirmado_em = ?
+        WHERE id = ? AND status = 'criado'
+    ");
+    $stmt->execute([$placa, $motorista, $data_expedicao, $volume, $usuario, $confirmado_em, $lote_id]);
+
+    if ($stmt->rowCount() === 0) {
+        return "Este lote não está mais aguardando confirmação (pode já ter sido processado por outro usuário).";
+    }
+
+    registrar_movimentacao_lote($lote_id, 'confirmado', $usuario);
+
+    return true;
+}
+
+// Registra a assinatura do motorista, finalizando e travando o lote.
+// Retorna true em caso de sucesso, ou uma string com o erro.
+function assinar_lote($lote_id, $usuario, $nome_assinatura, $imagem_base64) {
+    $nome_assinatura = trim($nome_assinatura);
+
+    if ($nome_assinatura === '') {
+        return "Informe o nome do motorista.";
+    }
+    if (trim((string)$imagem_base64) === '') {
+        return "Assinatura não capturada. Desenhe a assinatura antes de confirmar.";
+    }
+
+    $conn = get_auth_conn();
+    $assinado_em = date('Y-m-d H:i:s');
+
+    $stmt = $conn->prepare("
+        UPDATE lotes
+        SET status = 'assinado', assinatura_nome = ?, assinatura_imagem = ?, assinado_por = ?, assinado_em = ?
+        WHERE id = ? AND status = 'aguardando_assinatura'
+    ");
+    $stmt->execute([$nome_assinatura, $imagem_base64, $usuario, $assinado_em, $lote_id]);
+
+    if ($stmt->rowCount() === 0) {
+        return "Este lote não está mais aguardando assinatura (pode já ter sido assinado por outro usuário, ou ainda não foi confirmado).";
+    }
+
+    registrar_movimentacao_lote($lote_id, 'assinado', $usuario);
+
+    return true;
+}
+
+// Busca um lote pelo id. Retorna array associativo ou null se não existir.
+function buscar_lote($lote_id) {
+    $conn = get_auth_conn();
+    $stmt = $conn->prepare("SELECT * FROM lotes WHERE id = ?");
+    $stmt->execute([$lote_id]);
+    $lote = $stmt->fetch(PDO::FETCH_ASSOC);
+    return $lote !== false ? $lote : null;
+}

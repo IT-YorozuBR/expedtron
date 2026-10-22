@@ -1,0 +1,470 @@
+<?php
+require_once __DIR__ . '/auth.php';
+require_once __DIR__ . '/paginacao.php';
+require_once __DIR__ . '/parts_yorozu.php';
+require_once __DIR__ . '/codigos_equivalencia.php';
+exigir_lider();
+
+$conn = get_auth_conn();
+
+$lote_id = (int)($_GET['id'] ?? $_POST['id'] ?? 0);
+$lote = $lote_id > 0 ? buscar_lote($lote_id) : null;
+
+if ($lote === null) {
+    $_SESSION['aviso'] = "Lote não encontrado.";
+    header('Location: dashboard.php');
+    exit;
+}
+
+if ($lote['status'] === 'assinado' && !usuario_e_admin()) {
+    $_SESSION['aviso'] = "Este lote já foi assinado e não pode mais ser alterado.";
+    header('Location: dashboard.php');
+    exit;
+}
+
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'salvar') {
+    $ids_adicionar = $_POST['adicionar_ids'] ?? [];
+    $ids_remover = $_POST['remover_ids'] ?? [];
+
+    $erros = [];
+    $qtd_adicionadas = 0;
+    $qtd_removidas = 0;
+
+    if (!empty($ids_adicionar)) {
+        $resultado = adicionar_bipagens_lote($lote_id, $ids_adicionar, usuario_logado());
+        if ($resultado === true) {
+            $qtd_adicionadas = count($ids_adicionar);
+        } else {
+            $erros[] = $resultado;
+        }
+    }
+
+    foreach ($ids_remover as $validacao_id) {
+        $resultado = remover_bipagem_lote($lote_id, $validacao_id, usuario_logado());
+        if ($resultado === true) {
+            $qtd_removidas++;
+        } else {
+            $erros[] = $resultado;
+        }
+    }
+
+    if ($qtd_adicionadas > 0 || $qtd_removidas > 0) {
+        $partes = [];
+        if ($qtd_adicionadas > 0) $partes[] = "$qtd_adicionadas adicionada(s)";
+        if ($qtd_removidas > 0) $partes[] = "$qtd_removidas removida(s)";
+        $_SESSION['sucesso'] = "Alterações salvas: " . implode(', ', $partes) . ".";
+    }
+    if (!empty($erros)) {
+        $_SESSION['aviso'] = implode(' ', array_unique($erros));
+    } elseif ($qtd_adicionadas === 0 && $qtd_removidas === 0) {
+        $_SESSION['aviso'] = "Nenhuma alteração selecionada.";
+    }
+
+    header('Location: dashboard.php');
+    exit;
+}
+
+$aviso = $_SESSION['aviso'] ?? null;
+$sucesso = $_SESSION['sucesso'] ?? null;
+unset($_SESSION['aviso'], $_SESSION['sucesso']);
+
+// Bipagens já pertencentes a este lote
+$stmt_itens = $conn->prepare("SELECT * FROM validacoes WHERE lote_nome = ? ORDER BY id ASC");
+$stmt_itens->execute([$lote['nome']]);
+$itens_lote = $stmt_itens->fetchAll(PDO::FETCH_ASSOC);
+
+// Bipagens livres disponíveis para adicionar (mesmo critério de lotes.php),
+// agrupadas por part number - ver comentário equivalente em lotes.php sobre
+// por que buscar todas de uma vez (sem LIMIT no SQL) é seguro aqui.
+$bipagens_livres_todas = $conn->query("SELECT * FROM validacoes WHERE lote_nome IS NULL AND resultado = 'LIBERADO' AND elegivel_lote = 1 ORDER BY id DESC")->fetchAll(PDO::FETCH_ASSOC);
+$total_livres = count($bipagens_livres_todas);
+
+// Mapa de equivalência Renault<->Yorozu (Colômbia). Usado só para EXIBIR o PN
+// Brasil equivalente nas linhas/grupos vindos do fluxo Colômbia - ver
+// pn_exibicao_lote() e lote_bipagens_badge_pn_producao() abaixo.
+$mapa_equivalencia = carregar_mapa_equivalencia();
+
+$grupos_livres = agrupar_por_part_number($bipagens_livres_todas);
+$total_grupos_livres = count($grupos_livres);
+
+$opcoes_tamanho_pagina = [25, 50, 100, 300];
+$pg = paginacao_calcular($total_grupos_livres, $opcoes_tamanho_pagina, 50);
+$grupos_livres_pagina = array_slice($grupos_livres, $pg['offset'], $pg['tamanho_pagina'], true);
+
+list($rotulo_status, $classe_status) = rotulo_status_lote($lote['status']);
+?>
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Gerenciar Bipagens do Lote - Sistema de Validação de Expedição YAB</title>
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.1.3/dist/css/bootstrap.min.css" rel="stylesheet">
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css">
+    <style>
+        body {
+            background-color: #f8f9fa;
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            padding-bottom: 90px;
+        }
+        .header {
+            background-color: #2c3e50;
+            color: white;
+            padding: 20px 0;
+            margin-bottom: 30px;
+        }
+        .header .container {
+            flex-wrap: wrap;
+            row-gap: 10px;
+        }
+        .header .container > div:last-child {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 8px;
+        }
+        .card {
+            border: none;
+            border-radius: 10px;
+            box-shadow: 0 2px 10px rgba(0,0,0,0.1);
+        }
+        .btn-primary {
+            background-color: #3498db;
+            border: none;
+            font-weight: bold;
+        }
+        .lote-nome {
+            font-family: 'Courier New', monospace;
+            font-weight: bold;
+        }
+        .barra-salvar {
+            position: fixed;
+            bottom: 0;
+            left: 0;
+            right: 0;
+            background: white;
+            padding: 12px 20px;
+            box-shadow: 0 -2px 10px rgba(0,0,0,0.15);
+            z-index: 20;
+        }
+        .barra-salvar .container {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            flex-wrap: wrap;
+            gap: 10px;
+        }
+        tr.marcado-remover {
+            background-color: #fdecea !important;
+            text-decoration: line-through;
+            opacity: 0.75;
+        }
+        tr.marcado-adicionar {
+            background-color: #eafaf1 !important;
+        }
+        .grupo-header {
+            background-color: #f8f9fa;
+        }
+        .grupo-header td[role="button"] {
+            cursor: pointer;
+            user-select: none;
+        }
+        .grupo-toggle-icon {
+            transition: transform 0.2s ease;
+            color: #6c757d;
+        }
+        .grupo-header td[aria-expanded="true"] .grupo-toggle-icon {
+            transform: rotate(90deg);
+        }
+        .grupo-subtabela {
+            background-color: white;
+        }
+    </style>
+</head>
+<body>
+    <div class="header">
+        <div class="container d-flex justify-content-between align-items-center">
+            <div>
+                <h1 class="h3 mb-0"><i class="fas fa-boxes-stacked"></i> Gerenciar Bipagens do Lote</h1>
+                <div style="color:#bdc3c7;">Logado como: <?php echo htmlspecialchars(usuario_logado()); ?></div>
+            </div>
+            <div>
+                <a href="dashboard.php" class="btn btn-outline-light me-2"><i class="fas fa-arrow-left"></i> Dashboard</a>
+                <a href="logout.php" class="btn btn-outline-light"><i class="fas fa-sign-out-alt"></i> Sair</a>
+            </div>
+        </div>
+    </div>
+
+    <div class="container">
+        <?php if ($aviso): ?>
+        <div class="alert alert-warning alert-dismissible fade show">
+            <i class="fas fa-exclamation-triangle"></i> <?php echo htmlspecialchars($aviso); ?>
+            <button type="button" class="btn-close" data-bs-dismiss="alert"></button>
+        </div>
+        <?php endif; ?>
+
+        <?php if ($sucesso): ?>
+        <div class="alert alert-success alert-dismissible fade show">
+            <i class="fas fa-check-circle"></i> <?php echo htmlspecialchars($sucesso); ?>
+            <button type="button" class="btn-close" data-bs-dismiss="alert"></button>
+        </div>
+        <?php endif; ?>
+
+        <div class="card mb-4">
+            <div class="card-body d-flex justify-content-between align-items-center flex-wrap gap-2">
+                <div>
+                    <i class="fas fa-box"></i> Lote <span class="lote-nome"><?php echo htmlspecialchars($lote['nome']); ?></span>
+                    <span class="badge <?php echo $classe_status; ?> ms-2"><?php echo $rotulo_status; ?></span>
+                </div>
+                <div class="text-muted small">Criado em <?php echo htmlspecialchars($lote['criado_em']); ?> por <?php echo htmlspecialchars($lote['usuario']); ?></div>
+            </div>
+        </div>
+
+        <div class="alert alert-light border">
+            <i class="fas fa-circle-info"></i> Marque as bipagens que deseja adicionar ou remover. Nada é alterado até você clicar em <strong>Salvar Alterações</strong>.
+        </div>
+
+        <form method="POST" action="" id="formBipagens">
+            <input type="hidden" name="action" value="salvar">
+            <input type="hidden" name="id" value="<?php echo $lote_id; ?>">
+
+            <div class="card mb-4">
+                <div class="card-header fw-bold">
+                    <i class="fas fa-list-check"></i> Bipagens neste lote (<?php echo count($itens_lote); ?>)
+                </div>
+                <div class="card-body p-0">
+                    <?php if (empty($itens_lote)): ?>
+                    <div class="alert alert-info m-3 mb-0 text-center">
+                        <i class="fas fa-info-circle"></i> Este lote ainda não tem nenhuma bipagem.
+                    </div>
+                    <?php else: ?>
+                    <div class="table-responsive">
+                        <table class="table table-striped mb-0">
+                            <thead>
+                                <tr>
+                                    <th></th>
+                                    <th>ID</th>
+                                    <th>Part Number Produção</th>
+                                    <th>Part Number Expedição</th>
+                                    <th>Data</th>
+                                    <th>Hora</th>
+                                    <th>Usuário</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                <?php foreach ($itens_lote as $item): ?>
+                                <tr class="linha-item" data-id="<?php echo (int)$item['id']; ?>">
+                                    <td>
+                                        <div class="form-check" title="Marcar para remover">
+                                            <input type="checkbox" class="form-check-input chk-remover" name="remover_ids[]" value="<?php echo (int)$item['id']; ?>">
+                                        </div>
+                                    </td>
+                                    <td><?php echo (int)$item['id']; ?></td>
+                                    <td><?php echo lote_bipagens_badge_pn_producao($item['part_number1'], $item['part_number2'], $mapa_equivalencia); ?> <?php echo badge_duplicidade_confirmada($item); ?></td>
+                                    <td><span class="badge bg-secondary"><?php echo htmlspecialchars($item['part_number2']); ?></span></td>
+                                    <td><?php echo htmlspecialchars($item['data']); ?></td>
+                                    <td><?php echo htmlspecialchars($item['hora']); ?></td>
+                                    <td><?php echo htmlspecialchars($item['usuario']); ?></td>
+                                </tr>
+                                <?php endforeach; ?>
+                            </tbody>
+                        </table>
+                    </div>
+                    <?php endif; ?>
+                </div>
+            </div>
+
+            <?php paginacao_html($pg['pagina_atual'], $pg['total_paginas'], $pg['tamanho_pagina'], $opcoes_tamanho_pagina); ?>
+
+            <?php
+            // Monta os badges do "Part Number Produção": badge escuro com o
+            // código bipado na produção (normalmente o Renault); quando a
+            // bipagem veio do fluxo Colômbia, acrescenta um selo
+            // "🇨🇴 COLÔMBIA: <código equivalente Yorozu>". Só exibição.
+            function lote_bipagens_badge_pn_producao($part_number1, $part_number2, $mapa_equivalencia, $classe = 'bg-dark') {
+                $info = pn_exibicao_lote($part_number1, $part_number2, $mapa_equivalencia);
+                $html = '<span class="badge ' . $classe . '">' . htmlspecialchars($info['part_number_cliente']) . '</span>';
+                if ($info['eh_colombia']) {
+                    $selo = '🇨🇴 COLÔMBIA';
+                    if (!empty($info['part_number']) && $info['part_number'] !== $info['part_number_cliente']) {
+                        $selo .= ': ' . htmlspecialchars($info['part_number']);
+                    }
+                    $html .= ' <span class="badge bg-warning text-dark">' . $selo . '</span>';
+                }
+                return $html;
+            }
+
+            function lote_bipagens_renderizar_linha($b, $mapa_equivalencia) {
+                $identificacao_yorozu = identificar_part_number_yorozu($b['part_number1'], $b['part_number2']);
+                ?>
+                <tr class="linha-item">
+                    <td>
+                        <input type="checkbox" class="form-check-input chk-adicionar" name="adicionar_ids[]" value="<?php echo (int)$b['id']; ?>">
+                    </td>
+                    <td><?php echo (int)$b['id']; ?></td>
+                    <td><?php echo lote_bipagens_badge_pn_producao($b['part_number1'], $b['part_number2'], $mapa_equivalencia); ?> <?php echo badge_duplicidade_confirmada($b); ?></td>
+                    <td><span class="badge bg-secondary"><?php echo htmlspecialchars($b['part_number2']); ?></span></td>
+                    <td><?php echo htmlspecialchars($identificacao_yorozu['descricao'] ?? '-'); ?></td>
+                    <td><?php echo htmlspecialchars($identificacao_yorozu['cliente'] ?? '-'); ?></td>
+                    <td><?php echo htmlspecialchars($b['data']); ?></td>
+                    <td><?php echo htmlspecialchars($b['hora']); ?></td>
+                    <td><?php echo htmlspecialchars($b['usuario']); ?></td>
+                </tr>
+                <?php
+            }
+            ?>
+
+            <div class="card">
+                <div class="card-header d-flex justify-content-between align-items-center flex-wrap gap-2">
+                    <span class="fw-bold"><i class="fas fa-list"></i> Bipagens sem Lote, agrupadas por Part Number — página <?php echo $pg['pagina_atual']; ?> de <?php echo $pg['total_paginas']; ?> (<?php echo $total_grupos_livres; ?> part number(s), <?php echo $total_livres; ?> no total)</span>
+                    <div class="form-check mb-0">
+                        <input type="checkbox" class="form-check-input" id="selecionarTodos">
+                        <label class="form-check-label small" for="selecionarTodos">Selecionar todas (exibidas)</label>
+                    </div>
+                </div>
+                <div class="card-body p-0">
+                    <?php if (empty($grupos_livres_pagina)): ?>
+                    <div class="alert alert-info m-3 mb-0 text-center">
+                        <i class="fas fa-check-circle"></i> Não há bipagens livres no momento. Todas já estão em algum lote.
+                    </div>
+                    <?php else: ?>
+                    <div class="table-responsive">
+                        <table class="table mb-0">
+                            <thead>
+                                <tr>
+                                    <th></th>
+                                    <th>ID</th>
+                                    <th>Part Number Produção</th>
+                                    <th>Part Number Expedição</th>
+                                    <th>Descrição</th>
+                                    <th>Cliente</th>
+                                    <th>Data</th>
+                                    <th>Hora</th>
+                                    <th>Usuário</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                <?php foreach ($grupos_livres_pagina as $pn_grupo => $linhas_grupo): ?>
+                                <?php $slug_grupo = 'grupo-lb-' . md5($pn_grupo); ?>
+                                <?php $primeira_linha_grupo = reset($linhas_grupo); ?>
+                                <tr class="grupo-header">
+                                    <td>
+                                        <input type="checkbox" class="form-check-input chk-grupo" title="Selecionar todas as bipagens deste part number" data-grupo="<?php echo $slug_grupo; ?>">
+                                    </td>
+                                    <td colspan="8" role="button" data-bs-toggle="collapse" data-bs-target="#<?php echo $slug_grupo; ?>" aria-expanded="false" aria-controls="<?php echo $slug_grupo; ?>">
+                                        <i class="fas fa-chevron-right grupo-toggle-icon"></i>
+                                        <?php echo lote_bipagens_badge_pn_producao($pn_grupo, $primeira_linha_grupo['part_number2'] ?? '', $mapa_equivalencia, 'bg-dark fs-6'); ?>
+                                        <span class="badge bg-secondary"><?php echo count($linhas_grupo); ?> bipagem(ns)</span>
+                                    </td>
+                                </tr>
+                                <tr>
+                                    <td colspan="9" class="p-0 border-0">
+                                        <div class="collapse" id="<?php echo $slug_grupo; ?>">
+                                            <table class="table table-striped table-sm mb-0 grupo-subtabela">
+                                                <tbody>
+                                                    <?php foreach ($linhas_grupo as $b): ?>
+                                                    <?php lote_bipagens_renderizar_linha($b, $mapa_equivalencia); ?>
+                                                    <?php endforeach; ?>
+                                                </tbody>
+                                            </table>
+                                        </div>
+                                    </td>
+                                </tr>
+                                <?php endforeach; ?>
+                            </tbody>
+                        </table>
+                    </div>
+                    <?php endif; ?>
+                </div>
+            </div>
+
+            <?php paginacao_html($pg['pagina_atual'], $pg['total_paginas'], $pg['tamanho_pagina'], $opcoes_tamanho_pagina); ?>
+
+            <div class="barra-salvar">
+                <div class="container">
+                    <span class="text-muted small" id="resumoAlteracoes">Nenhuma alteração selecionada</span>
+                    <div class="d-flex gap-2">
+                        <a href="dashboard.php" class="btn btn-outline-secondary" id="btnCancelar">
+                            <i class="fas fa-xmark"></i> Cancelar
+                        </a>
+                        <button type="submit" class="btn btn-primary" id="btnSalvar" disabled>
+                            <i class="fas fa-check"></i> Salvar Alterações
+                        </button>
+                    </div>
+                </div>
+            </div>
+        </form>
+    </div>
+
+    <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.1.3/dist/js/bootstrap.bundle.min.js"></script>
+    <script>
+        const checkboxTodos = document.getElementById('selecionarTodos');
+        const checkboxesAdicionar = document.querySelectorAll('.chk-adicionar');
+        const checkboxesRemover = document.querySelectorAll('.chk-remover');
+        const checkboxesGrupo = document.querySelectorAll('.chk-grupo');
+        const resumo = document.getElementById('resumoAlteracoes');
+        const btnSalvar = document.getElementById('btnSalvar');
+
+        function atualizarResumo() {
+            const marcadosAdicionar = document.querySelectorAll('.chk-adicionar:checked').length;
+            const marcadosRemover = document.querySelectorAll('.chk-remover:checked').length;
+            const total = marcadosAdicionar + marcadosRemover;
+
+            if (total === 0) {
+                resumo.textContent = 'Nenhuma alteração selecionada';
+            } else {
+                const partes = [];
+                if (marcadosAdicionar > 0) partes.push(marcadosAdicionar + ' para adicionar');
+                if (marcadosRemover > 0) partes.push(marcadosRemover + ' para remover');
+                resumo.textContent = partes.join(' · ');
+            }
+
+            btnSalvar.disabled = total === 0;
+        }
+
+        checkboxTodos?.addEventListener('change', function() {
+            checkboxesAdicionar.forEach(chk => {
+                chk.checked = checkboxTodos.checked;
+                chk.closest('tr').classList.toggle('marcado-adicionar', chk.checked);
+            });
+            checkboxesGrupo.forEach(chk => chk.checked = checkboxTodos.checked);
+            atualizarResumo();
+        });
+
+        checkboxesAdicionar.forEach(chk => chk.addEventListener('change', function() {
+            chk.closest('tr').classList.toggle('marcado-adicionar', chk.checked);
+            atualizarResumo();
+        }));
+
+        checkboxesRemover.forEach(chk => chk.addEventListener('change', function() {
+            chk.closest('tr').classList.toggle('marcado-remover', chk.checked);
+            atualizarResumo();
+        }));
+
+        // Checkbox do cabeçalho de cada grupo: marca/desmarca todas as
+        // bipagens daquele part number de uma vez.
+        checkboxesGrupo.forEach(chkGrupo => chkGrupo.addEventListener('change', function() {
+            const container = document.getElementById(chkGrupo.dataset.grupo);
+            container?.querySelectorAll('.chk-adicionar').forEach(chk => {
+                chk.checked = chkGrupo.checked;
+                chk.closest('tr').classList.toggle('marcado-adicionar', chk.checked);
+            });
+            atualizarResumo();
+        }));
+
+        document.getElementById('formBipagens').addEventListener('submit', function(e) {
+            const marcadosAdicionar = document.querySelectorAll('.chk-adicionar:checked').length;
+            const marcadosRemover = document.querySelectorAll('.chk-remover:checked').length;
+            if (marcadosAdicionar === 0 && marcadosRemover === 0) {
+                e.preventDefault();
+                return;
+            }
+            const partes = [];
+            if (marcadosAdicionar > 0) partes.push(marcadosAdicionar + ' bipagem(ns) adicionada(s)');
+            if (marcadosRemover > 0) partes.push(marcadosRemover + ' bipagem(ns) removida(s)');
+            if (!confirm('Confirmar: ' + partes.join(' e ') + '?')) {
+                e.preventDefault();
+            }
+        });
+    </script>
+</body>
+</html>

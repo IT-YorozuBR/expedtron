@@ -1,0 +1,36 @@
+ETIQUETAS DE TESTE - Part Number 54401V206AY (fluxo NORMAL, sem Colômbia)
+==============================================================================
+
+Aqui a etiqueta de PRODUÇÃO e a de EXPEDIÇÃO trazem o MESMO código Yorozu
+(54401V206AY). A validação encontra o Part Number direto na etiqueta de
+expedição (sem passar pelo mapa de equivalência), então NÃO é o fluxo
+Colômbia: resultado_validacao['origem'] não vira 'COLOMBIA' e a mensagem de
+sucesso é a normal ("Carga liberada para despacho.", sem "(Código
+equivalente Colômbia)").
+
+Gravado: part_number1 = 54401V206AY, part_number2 = 54401V206AY.
+
+OBS. IMPORTANTE (comportamento pré-existente): nas telas de montagem de lote
+(lotes.php / lote_bipagens.php) e em leituras.php, a função leitura_eh_colombia()
+considera "Colômbia" QUALQUER part_number1 que exista no mapa de equivalência
+- e 54401V206AY está no mapa (lado Yorozu do par). Por isso a linha/grupo
+AINDA aparece com o selo "🇨🇴 COLÔMBIA", só que exibindo o próprio
+54401V206AY (não há troca de código, porque já é o PN Brasil). Se a intenção
+for que esse PN não seja marcado como Colômbia nessas telas, isso é um ajuste
+em leitura_eh_colombia()/pn_exibicao_lote(), não nas etiquetas.
+
+Cada etiqueta de produção tem serial ÚNICO e só pode ser lida 1 vez.
+
+------------------------------------------------------------------------
+PART NUMBER: 54401V206AY  (5 peças)
+------------------------------------------------------------------------
+Peça 1  Produção:  B8154401V206AY8M0070001   Expedição: EXP-CAIXA-54401V206AY-LOTEB
+Peça 2  Produção:  B8154401V206AY8M0070002   Expedição: EXP-CAIXA-54401V206AY-LOTEB
+Peça 3  Produção:  B8154401V206AY8M0070003   Expedição: EXP-CAIXA-54401V206AY-LOTEB
+Peça 4  Produção:  B8154401V206AY8M0070004   Expedição: EXP-CAIXA-54401V206AY-LOTEB
+Peça 5  Produção:  B8154401V206AY8M0070005   Expedição: EXP-CAIXA-54401V206AY-LOTEB
+
+==============================================================================
+Para mais peças, incremente o serial (…0070005 -> …0070006), mantendo o
+prefixo "B8154401V206AY8M007".
+Este arquivo pode ser apagado depois do teste.

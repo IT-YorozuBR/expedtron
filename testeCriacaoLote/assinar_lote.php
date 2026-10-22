@@ -19,20 +19,29 @@ if ($lote['status'] !== 'aguardando_assinatura') {
     exit;
 }
 
+// Lote de caminhão (upload de XML): o motorista assina UMA vez e a assinatura
+// vale para todas as notas do caminhão (ver assinar_caminhao() em auth.php).
+$caminhao_id = $lote['caminhao_id'] !== null ? (int)$lote['caminhao_id'] : null;
+$lotes_assinatura = $caminhao_id !== null ? listar_lotes_do_caminhao($caminhao_id) : [$lote];
+
 $erro = null;
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     // O nome do motorista já foi definido na confirmação do lote (confirmar_lote.php)
     // e não pode ser alterado aqui - usa sempre o valor gravado no lote, nunca o do POST.
-    $resultado = assinar_lote(
-        $lote_id,
-        usuario_logado(),
-        $lote['motorista'],
-        $_POST['assinatura_imagem'] ?? ''
-    );
+    $resultado = $caminhao_id !== null
+        ? assinar_caminhao($caminhao_id, usuario_logado(), $_POST['assinatura_imagem'] ?? '')
+        : assinar_lote(
+            $lote_id,
+            usuario_logado(),
+            $lote['motorista'],
+            $_POST['assinatura_imagem'] ?? ''
+        );
 
     if ($resultado === true) {
-        $_SESSION['sucesso'] = "Lote <strong>" . htmlspecialchars($lote['nome']) . "</strong> assinado com sucesso. Fluxo de expedição finalizado.";
+        $_SESSION['sucesso'] = $caminhao_id !== null
+            ? "Caminhão <strong>" . htmlspecialchars(titulo_caminhao($caminhao_id)) . "</strong> assinado com sucesso (" . count($lotes_assinatura) . " nota(s) com uma única assinatura)."
+            : "Lote <strong>" . htmlspecialchars($lote['nome']) . "</strong> assinado com sucesso. Fluxo de expedição finalizado.";
         header('Location: dashboard.php');
         exit;
     }
@@ -137,6 +146,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 <?php endif; ?>
             </div>
             <div class="card-body">
+                <?php if ($caminhao_id !== null): ?>
+                <div class="alert alert-info py-2 small">
+                    <i class="fas fa-truck"></i> Esta assinatura vale para as <strong><?php echo count($lotes_assinatura); ?> nota(s)</strong> do caminhão:
+                    <?php echo htmlspecialchars(implode(', ', array_map('titulo_lote', $lotes_assinatura))); ?>.
+                </div>
+                <?php endif; ?>
                 <div class="resumo-expedicao row">
                     <div class="col-6">
                         <dt>Placa</dt>

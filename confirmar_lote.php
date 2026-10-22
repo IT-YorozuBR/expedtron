@@ -14,31 +14,46 @@ if ($lote === null) {
 }
 
 // Editável em 'criado' (1ª confirmação) e 'aguardando_assinatura' (correção
-// antes da assinatura do motorista) - só trava de vez depois de assinado.
-if ($lote['status'] === 'assinado') {
+// antes da assinatura do motorista) - trava depois de assinado, EXCETO para
+// admin, que pode corrigir um erro de digitação mesmo com o lote já assinado
+// (ver editar_dados_lote_admin() em auth.php). Líder comum continua bloqueado.
+$eh_admin_editando_assinado = $lote['status'] === 'assinado' && usuario_e_admin();
+if ($lote['status'] === 'assinado' && !$eh_admin_editando_assinado) {
     $_SESSION['aviso'] = "Este lote já foi assinado e não pode mais ser alterado.";
     header('Location: dashboard.php');
     exit;
 }
-$eh_edicao = $lote['status'] === 'aguardando_assinatura';
+$eh_edicao = $lote['status'] === 'aguardando_assinatura' || $eh_admin_editando_assinado;
 
 $erro = null;
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
-    $resultado = confirmar_dados_lote(
-        $lote_id,
-        usuario_logado(),
-        $_POST['placa'] ?? '',
-        $_POST['motorista'] ?? '',
-        $_POST['data_expedicao'] ?? '',
-        $_POST['numero_nota'] ?? '',
-        $_POST['volume'] ?? ''
-    );
+    $resultado = $eh_admin_editando_assinado
+        ? editar_dados_lote_admin(
+            $lote_id,
+            usuario_logado(),
+            $_POST['placa'] ?? '',
+            $_POST['motorista'] ?? '',
+            $_POST['data_expedicao'] ?? '',
+            $_POST['numero_nota'] ?? '',
+            $_POST['volume'] ?? ''
+        )
+        : confirmar_dados_lote(
+            $lote_id,
+            usuario_logado(),
+            $_POST['placa'] ?? '',
+            $_POST['motorista'] ?? '',
+            $_POST['data_expedicao'] ?? '',
+            $_POST['numero_nota'] ?? '',
+            $_POST['volume'] ?? ''
+        );
 
     if ($resultado === true) {
-        $_SESSION['sucesso'] = $eh_edicao
-            ? "Dados de expedição do lote <strong>" . htmlspecialchars($lote['nome']) . "</strong> atualizados."
-            : "Dados de expedição do lote <strong>" . htmlspecialchars($lote['nome']) . "</strong> confirmados. Agora é só coletar a assinatura do motorista.";
+        $_SESSION['sucesso'] = $eh_admin_editando_assinado
+            ? "Dados de expedição do lote <strong>" . htmlspecialchars($lote['nome']) . "</strong> (já assinado) atualizados como admin."
+            : ($eh_edicao
+                ? "Dados de expedição do lote <strong>" . htmlspecialchars($lote['nome']) . "</strong> atualizados."
+                : "Dados de expedição do lote <strong>" . htmlspecialchars($lote['nome']) . "</strong> confirmados. Agora é só coletar a assinatura do motorista.");
         header('Location: dashboard.php');
         exit;
     }
@@ -108,6 +123,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         <?php if ($erro): ?>
         <div class="alert alert-danger">
             <i class="fas fa-exclamation-triangle"></i> <?php echo htmlspecialchars($erro); ?>
+        </div>
+        <?php endif; ?>
+
+        <?php if ($eh_admin_editando_assinado): ?>
+        <div class="alert alert-warning">
+            <i class="fas fa-user-shield"></i> Este lote já foi assinado pelo motorista. Você está editando como <strong>administrador</strong> - a assinatura e o status do lote não são desfeitos, só os dados de placa/motorista/data/nota/volume são corrigidos.
         </div>
         <?php endif; ?>
 

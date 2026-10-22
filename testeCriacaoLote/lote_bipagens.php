@@ -2,6 +2,7 @@
 require_once __DIR__ . '/auth.php';
 require_once __DIR__ . '/paginacao.php';
 require_once __DIR__ . '/parts_yorozu.php';
+require_once __DIR__ . '/codigos_equivalencia.php';
 exigir_lider();
 
 $conn = get_auth_conn();
@@ -15,8 +16,8 @@ if ($lote === null) {
     exit;
 }
 
-if ($lote['status'] === 'assinado') {
-    $_SESSION['aviso'] = "Este lote já foi assinado e não pode mais ser alterado.";
+if ($lote['status'] === 'finalizado' && !usuario_e_admin()) {
+    $_SESSION['aviso'] = "Este lote já foi finalizado e não pode mais ser alterado.";
     header('Location: dashboard.php');
     exit;
 }
@@ -76,7 +77,33 @@ $itens_lote = $stmt_itens->fetchAll(PDO::FETCH_ASSOC);
 // agrupadas por part number - ver comentário equivalente em lotes.php sobre
 // por que buscar todas de uma vez (sem LIMIT no SQL) é seguro aqui.
 $bipagens_livres_todas = $conn->query("SELECT * FROM validacoes WHERE lote_nome IS NULL AND resultado = 'LIBERADO' AND elegivel_lote = 1 ORDER BY id DESC")->fetchAll(PDO::FETCH_ASSOC);
+
+// Lote de XML/EDI: só mostra as bipagens livres dos part numbers pedidos
+// (direto ou pela equivalência Renault<->Yorozu) - mesma regra que
+// adicionar_bipagens_lote() já aplica na gravação. Lote manual (sem itens
+// esperados) continua vendo todas.
+$stmt_pns_pedidos = $conn->prepare("SELECT part_number FROM lote_itens_esperados WHERE lote_id = ?");
+$stmt_pns_pedidos->execute([$lote_id]);
+$pns_pedidos = $stmt_pns_pedidos->fetchAll(PDO::FETCH_COLUMN);
+if (!empty($pns_pedidos)) {
+    $mapa_eq_filtro = carregar_mapa_equivalencia();
+    $pedidos_norm = [];
+    foreach ($pns_pedidos as $pn_ped) {
+        $n = normalizar_part_number_comparacao($pn_ped);
+        $pedidos_norm[$n] = true;
+        if (isset($mapa_eq_filtro[$n])) { $pedidos_norm[$mapa_eq_filtro[$n]] = true; }
+    }
+    $bipagens_livres_todas = array_values(array_filter($bipagens_livres_todas, function ($b) use ($pedidos_norm) {
+        return isset($pedidos_norm[normalizar_part_number_comparacao($b['part_number1'])])
+            || isset($pedidos_norm[normalizar_part_number_comparacao($b['part_number2'])]);
+    }));
+}
 $total_livres = count($bipagens_livres_todas);
+
+// Mapa de equivalência Renault<->Yorozu (Colômbia). Usado só para EXIBIR o PN
+// Brasil equivalente nas linhas/grupos vindos do fluxo Colômbia - ver
+// pn_exibicao_lote() e lote_bipagens_badge_pn_producao() abaixo.
+$mapa_equivalencia = carregar_mapa_equivalencia();
 
 $grupos_livres = agrupar_por_part_number($bipagens_livres_todas);
 $total_grupos_livres = count($grupos_livres);
@@ -394,7 +421,7 @@ foreach ($pool_por_pn as $pn => $lista) {
                                                         <td><?php echo htmlspecialchars($b['data']); ?></td>
                                                         <td><?php echo htmlspecialchars($b['hora']); ?></td>
                                                         <td><?php echo htmlspecialchars($b['usuario']); ?></td>
-                                                        <td><span class="badge bg-dark"><?php echo htmlspecialchars($b['part_number1']); ?></span></td>
+                                                        <td><?php echo lote_bipagens_badge_pn_producao($b['part_number1'], $b['part_number2'], $mapa_equivalencia); ?></td>
                                                     </tr>
                                                     <?php endforeach; ?>
                                                 </tbody>
@@ -472,7 +499,7 @@ foreach ($pool_por_pn as $pn => $lista) {
                                                             </div>
                                                         </td>
                                                         <td><?php echo (int)$item['id']; ?></td>
-                                                        <td><span class="badge bg-dark"><?php echo htmlspecialchars($item['part_number1']); ?></span></td>
+                                                        <td><?php echo lote_bipagens_badge_pn_producao($item['part_number1'], $item['part_number2'], $mapa_equivalencia); ?></td>
                                                         <td><span class="badge bg-secondary"><?php echo htmlspecialchars($item['part_number2']); ?></span></td>
                                                         <td><?php echo htmlspecialchars($item['data']); ?></td>
                                                         <td><?php echo htmlspecialchars($item['hora']); ?></td>
@@ -495,7 +522,24 @@ foreach ($pool_por_pn as $pn => $lista) {
             <?php paginacao_html($pg['pagina_atual'], $pg['total_paginas'], $pg['tamanho_pagina'], $opcoes_tamanho_pagina); ?>
 
             <?php
-            function lote_bipagens_renderizar_linha($b) {
+            // Monta os badges do "Part Number Produção": badge escuro com o
+            // código bipado na produção (normalmente o Renault); quando a
+            // bipagem veio do fluxo Colômbia, acrescenta um selo
+            // "🇨🇴 COLÔMBIA: <código equivalente Yorozu>". Só exibição.
+            function lote_bipagens_badge_pn_producao($part_number1, $part_number2, $mapa_equivalencia, $classe = 'bg-dark') {
+                $info = pn_exibicao_lote($part_number1, $part_number2, $mapa_equivalencia);
+                $html = '<span class="badge ' . $classe . '">' . htmlspecialchars($info['part_number_cliente']) . '</span>';
+                if ($info['eh_colombia']) {
+                    $selo = '🇨🇴 COLÔMBIA';
+                    if (!empty($info['part_number']) && $info['part_number'] !== $info['part_number_cliente']) {
+                        $selo .= ': ' . htmlspecialchars($info['part_number']);
+                    }
+                    $html .= ' <span class="badge bg-warning text-dark">' . $selo . '</span>';
+                }
+                return $html;
+            }
+
+            function lote_bipagens_renderizar_linha($b, $mapa_equivalencia) {
                 $identificacao_yorozu = identificar_part_number_yorozu($b['part_number1'], $b['part_number2']);
                 ?>
                 <tr class="linha-item">
@@ -503,7 +547,7 @@ foreach ($pool_por_pn as $pn => $lista) {
                         <input type="checkbox" class="form-check-input chk-adicionar" name="adicionar_ids[]" value="<?php echo (int)$b['id']; ?>">
                     </td>
                     <td><?php echo (int)$b['id']; ?></td>
-                    <td><span class="badge bg-dark"><?php echo htmlspecialchars($b['part_number1']); ?></span></td>
+                    <td><?php echo lote_bipagens_badge_pn_producao($b['part_number1'], $b['part_number2'], $mapa_equivalencia); ?></td>
                     <td><span class="badge bg-secondary"><?php echo htmlspecialchars($b['part_number2']); ?></span></td>
                     <td><?php echo htmlspecialchars($identificacao_yorozu['descricao'] ?? '-'); ?></td>
                     <td><?php echo htmlspecialchars($identificacao_yorozu['cliente'] ?? '-'); ?></td>
@@ -547,13 +591,14 @@ foreach ($pool_por_pn as $pn => $lista) {
                             <tbody>
                                 <?php foreach ($grupos_livres_pagina as $pn_grupo => $linhas_grupo): ?>
                                 <?php $slug_grupo = 'grupo-lb-' . md5($pn_grupo); ?>
+                                <?php $primeira_linha_grupo = reset($linhas_grupo); ?>
                                 <tr class="grupo-header">
                                     <td>
                                         <input type="checkbox" class="form-check-input chk-grupo" title="Selecionar todas as bipagens deste part number" data-grupo="<?php echo $slug_grupo; ?>">
                                     </td>
                                     <td colspan="8" role="button" data-bs-toggle="collapse" data-bs-target="#<?php echo $slug_grupo; ?>" aria-expanded="false" aria-controls="<?php echo $slug_grupo; ?>">
                                         <i class="fas fa-chevron-right grupo-toggle-icon"></i>
-                                        <span class="badge bg-dark fs-6"><?php echo htmlspecialchars($pn_grupo); ?></span>
+                                        <?php echo lote_bipagens_badge_pn_producao($pn_grupo, $primeira_linha_grupo['part_number2'] ?? '', $mapa_equivalencia, 'bg-dark fs-6'); ?>
                                         <span class="badge bg-secondary"><?php echo count($linhas_grupo); ?> bipagem(ns)</span>
                                     </td>
                                 </tr>
@@ -563,7 +608,7 @@ foreach ($pool_por_pn as $pn => $lista) {
                                             <table class="table table-striped table-sm mb-0 grupo-subtabela">
                                                 <tbody>
                                                     <?php foreach ($linhas_grupo as $b): ?>
-                                                    <?php lote_bipagens_renderizar_linha($b); ?>
+                                                    <?php lote_bipagens_renderizar_linha($b, $mapa_equivalencia); ?>
                                                     <?php endforeach; ?>
                                                 </tbody>
                                             </table>
@@ -709,8 +754,45 @@ foreach ($pool_por_pn as $pn => $lista) {
             badge.classList.toggle('bg-success', faltam === 0);
         }
 
-        document.querySelectorAll('.chk-pool-item').forEach(chk => chk.addEventListener('change', function() {
+        // Limite: em cada painel só dá para marcar o que ainda falta do part
+        // number (o servidor também recusa quantidade acima do pedido).
+        function limitePainel(chk) {
+            const alvo = chk.closest('.collapse')?.id;
+            const badge = alvo ? document.querySelector('.badge-faltam[data-alvo="' + alvo + '"]') : null;
+            if (!badge) { return Infinity; }
+            return parseInt(badge.dataset.base, 10) || 0;
+        }
+        function podeMarcar(chk) {
+            const alvo = chk.closest('.collapse')?.id;
+            const marcadas = document.querySelectorAll('#' + alvo + ' .chk-pool-item:checked').length;
+            return marcadas < limitePainel(chk);
+        }
+        // Marca com respeito ao limite; devolve true se marcou.
+        function marcarPoolItem(chk) {
+            if (chk.checked) { return false; }
+            if (!podeMarcar(chk)) { return false; }
+            chk.checked = true;
             sincronizarPoolItem(chk);
+            return true;
+        }
+
+        document.querySelectorAll('.chk-pool-item').forEach(chk => chk.addEventListener('change', function() {
+            if (chk.checked) {
+                chk.checked = false;              // testa o limite antes de aceitar
+                if (!marcarPoolItem(chk)) {
+                    const alvo = chk.closest('.collapse')?.id;
+                    const badge = document.querySelector('.badge-faltam[data-alvo="' + alvo + '"]');
+                    if (badge) {
+                        const antes = badge.textContent;
+                        badge.textContent = 'limite do pedido atingido';
+                        setTimeout(() => atualizarFaltam(alvo), 1500);
+                    }
+                    atualizarResumo();
+                    return;
+                }
+            } else {
+                sincronizarPoolItem(chk);
+            }
             atualizarResumo();
         }));
 
@@ -723,12 +805,12 @@ foreach ($pool_por_pn as $pn => $lista) {
         }
         document.querySelectorAll('.btn-pool-data').forEach(btn => btn.addEventListener('click', function() {
             poolItens(btn.dataset.alvo).forEach(chk => {
-                if (chk.dataset.data === btn.dataset.data) { chk.checked = true; sincronizarPoolItem(chk); }
+                if (chk.dataset.data === btn.dataset.data) { marcarPoolItem(chk); }
             });
             atualizarResumo();
         }));
         document.querySelectorAll('.btn-pool-todos').forEach(btn => btn.addEventListener('click', function() {
-            poolItens(btn.dataset.alvo).forEach(chk => { chk.checked = true; sincronizarPoolItem(chk); });
+            poolItens(btn.dataset.alvo).forEach(chk => { marcarPoolItem(chk); });
             atualizarResumo();
         }));
         document.querySelectorAll('.btn-pool-limpar').forEach(btn => btn.addEventListener('click', function() {
@@ -745,9 +827,7 @@ foreach ($pool_por_pn as $pn => $lista) {
             let marcadas = 0;
             ids.forEach(id => {
                 const chk = formBip.querySelector('.chk-pool-item[value="' + id + '"]');
-                if (chk && !chk.checked) {
-                    chk.checked = true;
-                    sincronizarPoolItem(chk);
+                if (chk && marcarPoolItem(chk)) {
                     chk.closest('.collapse')?.classList.add('show');
                     marcadas++;
                 }

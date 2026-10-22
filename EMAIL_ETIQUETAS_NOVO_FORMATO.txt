@@ -1,0 +1,46 @@
+Assunto: Etiquetas de ordem de produção – QR code repetido entre etiquetas gera "duplicidade" na bipagem
+
+Olá,
+
+Depois da implantação do novo layout das etiquetas de ordem de produção, algumas leituras passaram a ser bloqueadas como "etiqueta já bipada" no sistema de expedição. Analisei o arquivo tmp266293260.pdf (em anexo) e identifiquei a causa.
+
+O QUE ENCONTREI
+O arquivo tem 34 páginas, com 4 etiquetas por página (136 etiquetas, cada uma com dois QR codes iguais, por causa do canhoto). Todas as 135 etiquetas lidas usam apenas 12 códigos diferentes: etiquetas distintas da mesma ordem saem com exatamente o mesmo QR code.
+
+O QR segue a estrutura: prefixo + part number + SNP + "M" + número da ordem. Exemplo:
+   B7C 555017LR0A 12 M10242920
+O trecho "M10242920" é o número da ORDEM, e não de cada peça/etiqueta. Por isso, todas as etiquetas dessa ordem (24 no arquivo) têm o mesmo código.
+
+Etiquetas por ordem no arquivo:
+   M10242915: 3    M10242916: 5    M10242917: 3    M10242918: 17
+   M10242919: 17   M10242920: 24   M10242921: 20   M10242922: 5
+   M10242923: 5    M10242924: 2    M10242925: 15   M10242926: 19
+
+Esses totais batem com o "y" impresso no rodapé de cada etiqueta ("x/y").
+
+POR QUE ISSO GERA DUPLICIDADE
+O sistema de bipagem libera a primeira etiqueta de cada código e bloqueia as seguintes, porque considera que a mesma etiqueta física foi lida duas vezes. Como todas as etiquetas da ordem têm o mesmo QR, da segunda em diante ficam bloqueadas, mesmo sendo peças diferentes.
+
+NÃO É PROBLEMA DE FORMATO DO ARQUIVO
+Os QR codes são lidos normalmente e o sistema extrai o part number corretamente nos 12 códigos (inclusive com os espaços do texto). O ponto é o conteúdo repetido.
+
+COMPARAÇÃO COM O PADRÃO ANTERIOR
+As etiquetas antigas tinham um número que mudava a cada peça, por exemplo:
+   B7C555017LR0A12M002350738
+   B7C555017LR0A12M002350737
+No novo layout, esse campo passou a receber o número da ordem (8 dígitos), igual para todas as etiquetas dela.
+
+O QUE PRECISAMOS
+Que cada etiqueta tenha um identificador único dentro do QR code. Duas possibilidades:
+   1. Voltar a usar um serial por peça/etiqueta no lugar do número da ordem; ou
+   2. Acrescentar ao QR o contador "x" que já é impresso no rodapé (1, 2, 3 … de "x/y"), mantendo o número da ordem. Ex.: B7C555017LR0A12M10242920 + 045.
+
+Observação: no arquivo, o "x" é um contador do lote de impressão (vai de 1 a 135, sem repetir; por isso aparecem valores como 46/24). Preciso confirmar com vocês se esse contador reinicia a cada impressão ou se a mesma ordem pode ser reimpressa; se sim, o identificador precisa ser único também entre impressões (por exemplo, serial por etiqueta).
+
+Também gostaria de saber se o formato do QR (prefixo B7C/B7D + part number + SNP + código) vai mudar, para ajustarmos a leitura do nosso lado se necessário.
+
+Fico à disposição para testar um arquivo de exemplo com o novo formato antes da liberação.
+
+Atenciosamente,
+Lucas
+TI – Yorozu do Brasil

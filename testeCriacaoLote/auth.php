@@ -102,6 +102,18 @@ function get_auth_conn() {
         $conn->exec("ALTER TABLE validacoes ADD COLUMN elegivel_lote INTEGER NOT NULL DEFAULT 1");
     }
 
+    // Bipagem "liberada" com o modo "permitir duplicadas" ligado (ver
+    // permitir_duplicadas_ativo()): a etiqueta já tinha sido liberada antes e
+    // mesmo assim foi aceita. O código vai em etiqueta_producao_duplicada, e não
+    // em etiqueta_producao, para não colidir com o índice único das LIBERADAS.
+    $nomes_validacoes = array_column($colunas_validacoes, 'name');
+    if (!in_array('duplicidade_confirmada', $nomes_validacoes, true)) {
+        $conn->exec("ALTER TABLE validacoes ADD COLUMN duplicidade_confirmada INTEGER NOT NULL DEFAULT 0");
+    }
+    if (!in_array('etiqueta_producao_duplicada', $nomes_validacoes, true)) {
+        $conn->exec("ALTER TABLE validacoes ADD COLUMN etiqueta_producao_duplicada TEXT");
+    }
+
     // Índices para as buscas mais frequentes em `validacoes`, que só cresce
     // (histórico de expedição não é limpo) - sem eles, cada consulta abaixo
     // faz uma varredura completa da tabela:
@@ -156,10 +168,55 @@ function get_auth_conn() {
         // montado na importação de NF-e a partir do texto "{num} janela {data}" do
         // <infCpl> + os part numbers. 'nome' continua sendo o código único interno.
         'titulo' => "TEXT",
+        // Caminhão ao qual este lote pertence (ver tabela 'caminhoes' abaixo) -
+        // só preenchido para lotes criados pelo upload de XML/NF-e, onde vários
+        // arquivos sobem juntos e formam a mesma carga física. NULL para lotes
+        // manuais (lotes.php) e de EDI, que continuam sem esse agrupamento.
+        'caminhao_id' => "INTEGER",
+        // Assinatura do LÍDER (usuário já logado, diferente do motorista que não
+        // tem login) que finaliza o lote depois da assinatura do motorista - ver
+        // status 'finalizado' e assinar_lote_lider() abaixo.
+        'lider_assinatura_imagem' => "TEXT",
+        'finalizado_por' => "TEXT",
+        'finalizado_em' => "TEXT",
     ];
     foreach ($colunas_lotes_novas as $nome_coluna => $definicao) {
         if (!in_array($nome_coluna, $nomes_colunas_lotes, true)) {
             $conn->exec("ALTER TABLE lotes ADD COLUMN $nome_coluna $definicao");
+        }
+    }
+
+    // Caminhão: agrupa os lotes criados a partir de um mesmo upload de XML/NF-e
+    // (vários arquivos sobem juntos = mesma carga física). Preparação para uma
+    // futura automação (CLP liberando uma catraca) quando todas as notas do
+    // caminhão estiverem finalizadas - por enquanto só guarda o estado, sem
+    // nenhuma integração externa. Placa/motorista/data de expedição vivem aqui
+    // (digitados uma vez por caminhão) em vez de repetidos em cada lote/nota.
+    $conn->exec("CREATE TABLE IF NOT EXISTS caminhoes (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        criado_em TEXT NOT NULL,
+        usuario TEXT NOT NULL
+    )");
+    $colunas_caminhoes = $conn->query("PRAGMA table_info(caminhoes)")->fetchAll(PDO::FETCH_ASSOC);
+    $nomes_colunas_caminhoes = array_column($colunas_caminhoes, 'name');
+    $colunas_caminhoes_novas = [
+        // 'aberto' enquanto algum lote ainda não foi finalizado pelo líder;
+        // 'pronto' quando o último lote finaliza, aguardando a ação manual
+        // de finalizar_caminhao(); 'completo' depois dessa confirmação -
+        // ver atualizar_status_caminhao_se_pronto() e finalizar_caminhao().
+        'status' => "TEXT NOT NULL DEFAULT 'aberto'",
+        'placa' => "TEXT",
+        'motorista' => "TEXT",
+        'data_expedicao' => "TEXT",
+        'confirmado_por' => "TEXT",
+        'confirmado_em' => "TEXT",
+        // Usuário que clicou em "Finalizar Caminhão" (finalizar_caminhao()).
+        'finalizado_por' => "TEXT",
+        'completo_em' => "TEXT",
+    ];
+    foreach ($colunas_caminhoes_novas as $nome_coluna => $definicao) {
+        if (!in_array($nome_coluna, $nomes_colunas_caminhoes, true)) {
+            $conn->exec("ALTER TABLE caminhoes ADD COLUMN $nome_coluna $definicao");
         }
     }
 
@@ -217,7 +274,50 @@ function get_auth_conn() {
         usuario TEXT NOT NULL
     )");
 
+    // Ajuste manual (só admin, tela clientes_partnumbers.php) do cliente de um
+    // part number. Tem prioridade sobre a planilha Parts Yorozu.xlsx, o mapa
+    // de equivalência e a heurística por sufixo (ver cliente_da_bipagem() em
+    // parts_yorozu.php). `codigo` é sempre normalizado
+    // (normalizar_codigo_parts_yorozu): só A-Z0-9, maiúsculo.
+    $conn->exec("CREATE TABLE IF NOT EXISTS part_number_clientes (
+        codigo TEXT PRIMARY KEY,
+        cliente TEXT NOT NULL,
+        atualizado_por TEXT,
+        atualizado_em TEXT NOT NULL
+    )");
+
+    // Configurações gerais do sistema (chave/valor), alteráveis só por admin.
+    $conn->exec("CREATE TABLE IF NOT EXISTS configuracoes (
+        chave TEXT PRIMARY KEY,
+        valor TEXT NOT NULL,
+        atualizado_por TEXT,
+        atualizado_em TEXT
+    )");
+
     return $conn;
+}
+
+// ===== CONFIGURAÇÕES =====
+function config_get($chave, $padrao = null) {
+    $stmt = get_auth_conn()->prepare("SELECT valor FROM configuracoes WHERE chave = ?");
+    $stmt->execute([$chave]);
+    $valor = $stmt->fetchColumn();
+    $stmt->closeCursor();
+    return $valor !== false ? $valor : $padrao;
+}
+
+function config_set($chave, $valor, $usuario) {
+    get_auth_conn()->prepare("INSERT INTO configuracoes (chave, valor, atualizado_por, atualizado_em) VALUES (?, ?, ?, ?)
+        ON CONFLICT(chave) DO UPDATE SET valor = excluded.valor, atualizado_por = excluded.atualizado_por, atualizado_em = excluded.atualizado_em")
+        ->execute([$chave, (string)$valor, $usuario, date('Y-m-d H:i:s')]);
+}
+
+// Modo "permitir duplicadas": quando ligado por um admin (botão no menu
+// Sistema de Expedicao.php), a bipagem NÃO bloqueia mais a releitura de uma
+// etiqueta de produção já liberada - nenhum aviso, a leitura segue normal.
+// Necessário enquanto etiquetas diferentes saírem com o mesmo QR code.
+function permitir_duplicadas_ativo() {
+    return config_get('permitir_duplicadas', '0') === '1';
 }
 
 // ===== LOGS (gravados no banco, tabela `logs`) =====
@@ -525,6 +625,163 @@ function gerar_nome_unico_lote($conn) {
     return $nome;
 }
 
+// Cria um caminhão (agrupador de lotes vindos de um mesmo upload de XML/NF-e
+// - ver upload_xml.php). Nasce 'aberto'; vira 'pronto' quando o último lote
+// vinculado a ele for finalizado pelo líder (ver
+// atualizar_status_caminhao_se_pronto()), e só vira 'completo' depois da
+// confirmação manual em finalizar_caminhao(). Retorna o id do caminhão criado.
+function criar_caminhao($usuario) {
+    $conn = get_auth_conn();
+    $criado_em = date('Y-m-d H:i:s');
+    $stmt = $conn->prepare("INSERT INTO caminhoes (criado_em, usuario, status) VALUES (?, ?, 'aberto')");
+    $stmt->execute([$criado_em, $usuario]);
+    return (int)$conn->lastInsertId();
+}
+
+// Busca um caminhão pelo id. Retorna array associativo ou null se não existir.
+function buscar_caminhao($caminhao_id) {
+    $conn = get_auth_conn();
+    $stmt = $conn->prepare("SELECT * FROM caminhoes WHERE id = ?");
+    $stmt->execute([$caminhao_id]);
+    $caminhao = $stmt->fetch(PDO::FETCH_ASSOC);
+    return $caminhao !== false ? $caminhao : null;
+}
+
+// Só dá para acrescentar uma nota (upload_xml.php?caminhao_id=) a um caminhão
+// que ainda está 'aberto' e cujos dados (placa/motorista/data) ainda não foram
+// confirmados: depois disso os lotes já foram confirmados/assinados e um lote
+// novo ficaria fora desse fluxo. Retorna true ou uma string com o motivo.
+function caminhao_aceita_nova_nota($caminhao_id) {
+    $caminhao = buscar_caminhao($caminhao_id);
+    if ($caminhao === null) {
+        return "Caminhão #$caminhao_id não encontrado.";
+    }
+    if ($caminhao['status'] !== 'aberto' || !empty($caminhao['placa'])) {
+        return "O caminhão #$caminhao_id já teve os dados confirmados (ou está pronto/finalizado) e não aceita novas notas.";
+    }
+    return true;
+}
+
+// Lista os lotes vinculados a um caminhão, na ordem em que foram criados
+// (mesma ordem das notas no upload original).
+function listar_lotes_do_caminhao($caminhao_id) {
+    $conn = get_auth_conn();
+    $stmt = $conn->prepare("SELECT * FROM lotes WHERE caminhao_id = ? ORDER BY id ASC");
+    $stmt->execute([$caminhao_id]);
+    return $stmt->fetchAll(PDO::FETCH_ASSOC);
+}
+
+// Rótulo de exibição de um caminhão: lista as notas dos lotes que o compõem
+// (ex.: "3 nota(s): 92957, 92958, 92959"). Calculado na hora em vez de
+// guardado, para nunca ficar desatualizado se um lote for excluído/editado.
+function titulo_caminhao($caminhao_id) {
+    $lotes = listar_lotes_do_caminhao($caminhao_id);
+    if (empty($lotes)) {
+        return "Caminhão #$caminhao_id (sem notas)";
+    }
+    $rotulos = array_map(function ($lote) {
+        $nota = trim((string)($lote['numero_nota'] ?? ''));
+        return $nota !== '' ? $nota : titulo_lote($lote);
+    }, $lotes);
+    return count($lotes) . ' nota(s): ' . implode(', ', $rotulos);
+}
+
+// Rótulo (texto + classe de badge) exibido para o status de um caminhão.
+// Compartilhado por dashboard.php.
+function rotulo_status_caminhao($status) {
+    switch ($status) {
+        case 'pronto': return ['Pronto para Finalizar', 'bg-warning text-dark'];
+        case 'completo': return ['Completo — Liberado', 'bg-success'];
+        default: return ['Em andamento', 'bg-secondary'];
+    }
+}
+
+// Confere se todos os lotes de um caminhão já foram finalizados (assinatura
+// do líder) e, se sim, marca o caminhão como 'pronto' - fica aguardando a
+// ação manual de finalizar_caminhao() (feita pelo líder/admin em
+// confirmar_caminhao.php) antes de virar 'completo' de verdade, o estado
+// que no futuro um CLP vai consultar para liberar a catraca. Chamada de
+// dentro de assinar_lote_lider() a cada lote finalizado; guard
+// 'status = aberto' deixa a chamada idempotente (seguro repetir).
+function atualizar_status_caminhao_se_pronto($caminhao_id) {
+    $conn = get_auth_conn();
+    $stmt = $conn->prepare("SELECT COUNT(*) FROM lotes WHERE caminhao_id = ? AND status != 'finalizado'");
+    $stmt->execute([$caminhao_id]);
+    if ((int)$stmt->fetchColumn() > 0) {
+        return;
+    }
+
+    $conn->prepare("UPDATE caminhoes SET status = 'pronto' WHERE id = ? AND status = 'aberto'")
+        ->execute([$caminhao_id]);
+
+    log_message('info', "Caminhão #$caminhao_id pronto para finalizar - todos os lotes finalizados, aguardando confirmação manual.");
+}
+
+// Finaliza de vez um caminhão 'pronto' (todos os lotes já finalizados pelo
+// líder) - ação manual, feita por qualquer líder/admin (mesma permissão de
+// exigir_lider() nas outras telas de lote), que marca o momento em que a
+// carga está realmente liberada. É esse status ('completo') que, no futuro,
+// um CLP vai consultar para abrir a catraca. Retorna true em caso de
+// sucesso, ou uma string com o erro.
+function finalizar_caminhao($caminhao_id, $usuario) {
+    $conn = get_auth_conn();
+    $completo_em = date('Y-m-d H:i:s');
+
+    $stmt = $conn->prepare("UPDATE caminhoes SET status = 'completo', finalizado_por = ?, completo_em = ? WHERE id = ? AND status = 'pronto'");
+    $stmt->execute([$usuario, $completo_em, $caminhao_id]);
+
+    if ($stmt->rowCount() === 0) {
+        return "Este caminhão não está pronto para finalizar (ainda tem nota sem assinatura do líder, ou já foi finalizado).";
+    }
+
+    log_message('info', "Usuário '$usuario' finalizou o caminhão #$caminhao_id.");
+
+    return true;
+}
+
+// Edita placa/motorista/data de expedição de um caminhão já 'pronto' ou
+// 'completo' - só admin pode chamar (checagem reforçada aqui, além do
+// exigir_admin() em confirmar_caminhao.php), para corrigir erro de
+// digitação depois que todos os lotes já foram assinados/finalizados, sem
+// precisar desfazer nada. Nesses dois estados o fluxo normal
+// (confirmar_dados_caminhao(), que reaproveita confirmar_dados_lote() por
+// lote) não funciona mais - os lotes já estão 'finalizado', fora da faixa
+// de status que confirmar_dados_lote() aceita - então esta é a única forma
+// de corrigir esses dados depois desse ponto. Não muda o status do
+// caminhão nem dos lotes. Propaga os três campos para cada lote do
+// caminhão também, já que o dashboard exibe placa/motorista/data a partir
+// do próprio lote (duplicados na confirmação, ver confirmar_dados_caminhao()).
+// Retorna true em caso de sucesso, ou uma string com o erro.
+function editar_dados_caminhao_admin($caminhao_id, $usuario, $placa, $motorista, $data_expedicao) {
+    if (!usuario_e_admin()) {
+        return "Apenas administradores podem editar um caminhão já pronto/finalizado.";
+    }
+
+    $placa = trim($placa);
+    $motorista = trim($motorista);
+    $data_expedicao = trim($data_expedicao);
+
+    if ($placa === '' || $motorista === '' || $data_expedicao === '') {
+        return "Preencha placa, motorista e data de expedição.";
+    }
+
+    $conn = get_auth_conn();
+
+    $stmt = $conn->prepare("UPDATE caminhoes SET placa = ?, motorista = ?, data_expedicao = ? WHERE id = ? AND status IN ('pronto', 'completo')");
+    $stmt->execute([$placa, $motorista, $data_expedicao, $caminhao_id]);
+
+    if ($stmt->rowCount() === 0) {
+        return "Este caminhão não está pronto/finalizado (use a confirmação normal) ou não foi encontrado.";
+    }
+
+    $conn->prepare("UPDATE lotes SET placa = ?, motorista = ?, data_expedicao = ? WHERE caminhao_id = ?")
+        ->execute([$placa, $motorista, $data_expedicao, $caminhao_id]);
+
+    log_message('info', "Admin '$usuario' editou os dados do caminhão #$caminhao_id já pronto/finalizado.");
+
+    return true;
+}
+
 // Cria um lote "esperado" a partir de itens de um pedido EDI (ver
 // upload_edi.php), antes de qualquer bipagem existir. Diferente de
 // criar_lote(), não mexe em `validacoes` - o lote nasce sem nenhuma bipagem
@@ -545,7 +802,7 @@ function titulo_lote($lote) {
     return $titulo !== '' ? $titulo : (string)($lote['nome'] ?? '');
 }
 
-function criar_lote_a_partir_de_itens_esperados(array $itens, $usuario, $titulo = null) {
+function criar_lote_a_partir_de_itens_esperados(array $itens, $usuario, $titulo = null, $caminhao_id = null) {
     $itens_validos = [];
     foreach ($itens as $item) {
         $part_number = trim((string)($item['part_number'] ?? ''));
@@ -596,8 +853,8 @@ function criar_lote_a_partir_de_itens_esperados(array $itens, $usuario, $titulo 
     $conn->beginTransaction();
     try {
         $titulo_limpo = ($titulo !== null && trim((string)$titulo) !== '') ? trim((string)$titulo) : null;
-        $stmt = $conn->prepare("INSERT INTO lotes (nome, criado_em, usuario, status, origem, numero_nota, titulo) VALUES (?, ?, ?, 'criado', 'edi', ?, ?)");
-        $stmt->execute([$nome, $criado_em, $usuario, $numero_nota, $titulo_limpo]);
+        $stmt = $conn->prepare("INSERT INTO lotes (nome, criado_em, usuario, status, origem, numero_nota, titulo, caminhao_id) VALUES (?, ?, ?, 'criado', 'edi', ?, ?, ?)");
+        $stmt->execute([$nome, $criado_em, $usuario, $numero_nota, $titulo_limpo, $caminhao_id]);
         $lote_id = (int)$conn->lastInsertId();
 
         $stmt_item = $conn->prepare("
@@ -735,8 +992,9 @@ function adicionar_bipagens_lote($lote_id, array $ids, $usuario) {
     if ($lote === null) {
         return "Lote não encontrado.";
     }
-    if ($lote['status'] === 'assinado') {
-        return "Este lote já foi assinado e não pode mais ser alterado.";
+    $pos_assinatura = $lote['status'] === 'finalizado';
+    if ($pos_assinatura && !usuario_e_admin()) {
+        return "Este lote já foi finalizado e não pode mais ser alterado.";
     }
 
     $conn = get_auth_conn();
@@ -774,6 +1032,54 @@ function adicionar_bipagens_lote($lote_id, array $ids, $usuario) {
         if (!empty($fora)) {
             return "Estas bipagens não fazem parte dos itens cadastrados neste lote (NF-e/XML): " . implode(', ', array_unique($fora)) . ".";
         }
+
+        // Não deixa passar da quantidade pedida: por part number (equivalentes
+        // Renault<->Yorozu contam como o mesmo), o que já está no lote + o que
+        // está sendo adicionado não pode exceder o total esperado.
+        $canon = function ($codigo) use ($mapa_equivalencia) {
+            $n = normalizar_part_number_comparacao($codigo);
+            if ($n === '') { return ''; }
+            return isset($mapa_equivalencia[$n]) ? min($n, $mapa_equivalencia[$n]) : $n;
+        };
+        $esperado_por = [];
+        $rotulo_por = [];
+        $stmt_q = $conn->prepare("SELECT part_number, quantidade_esperada FROM lote_itens_esperados WHERE lote_id = ?");
+        $stmt_q->execute([$lote_id]);
+        foreach ($stmt_q->fetchAll(PDO::FETCH_ASSOC) as $it) {
+            $c = $canon($it['part_number']);
+            $esperado_por[$c] = ($esperado_por[$c] ?? 0) + (int)$it['quantidade_esperada'];
+            $rotulo_por[$c] = $rotulo_por[$c] ?? $it['part_number'];
+        }
+        $classificar = function ($b) use ($canon, $esperado_por) {
+            foreach ([$b['part_number1'], $b['part_number2']] as $cod) {
+                $c = $canon($cod);
+                if ($c !== '' && isset($esperado_por[$c])) { return $c; }
+            }
+            return null;
+        };
+
+        $qtd_por = [];
+        $stmt_ja = $conn->prepare("SELECT part_number1, part_number2 FROM validacoes WHERE lote_nome = ? AND resultado = 'LIBERADO'");
+        $stmt_ja->execute([$lote['nome']]);
+        foreach ($stmt_ja->fetchAll(PDO::FETCH_ASSOC) as $b) {
+            $c = $classificar($b);
+            if ($c !== null) { $qtd_por[$c] = ($qtd_por[$c] ?? 0) + 1; }
+        }
+        $stmt_novas = $conn->prepare("SELECT part_number1, part_number2 FROM validacoes WHERE id IN ($ph_sel) AND lote_nome IS NULL AND resultado = 'LIBERADO' AND elegivel_lote = 1");
+        $stmt_novas->execute($ids);
+        foreach ($stmt_novas->fetchAll(PDO::FETCH_ASSOC) as $b) {
+            $c = $classificar($b);
+            if ($c !== null) { $qtd_por[$c] = ($qtd_por[$c] ?? 0) + 1; }
+        }
+        $excedeu = [];
+        foreach ($qtd_por as $c => $qtd) {
+            if ($qtd > $esperado_por[$c]) {
+                $excedeu[] = $rotulo_por[$c] . " (pedido {$esperado_por[$c]}, ficaria com $qtd)";
+            }
+        }
+        if (!empty($excedeu)) {
+            return "Quantidade maior que a pedida neste lote: " . implode('; ', $excedeu) . ".";
+        }
     }
 
     $placeholders = implode(',', array_fill(0, count($ids), '?'));
@@ -785,8 +1091,8 @@ function adicionar_bipagens_lote($lote_id, array $ids, $usuario) {
         return "Nenhuma das bipagens selecionadas estava disponível (pode já ter sido movida por outro usuário).";
     }
 
-    registrar_movimentacao_lote($lote_id, 'bipagem_adicionada', $usuario);
-    log_message('info', "Usuário '$usuario' adicionou $qtd bipagem(ns) (ids: " . implode(',', $ids) . ") ao lote '{$lote['nome']}'");
+    registrar_movimentacao_lote($lote_id, $pos_assinatura ? 'bipagem_adicionada_admin' : 'bipagem_adicionada', $usuario);
+    log_message('info', "Usuário '$usuario' adicionou $qtd bipagem(ns) (ids: " . implode(',', $ids) . ") ao lote '{$lote['nome']}'" . ($pos_assinatura ? ' [lote já finalizado - edição admin]' : ''));
 
     return true;
 }
@@ -804,8 +1110,9 @@ function remover_bipagem_lote($lote_id, $validacao_id, $usuario) {
     if ($lote === null) {
         return "Lote não encontrado.";
     }
-    if ($lote['status'] === 'assinado') {
-        return "Este lote já foi assinado e não pode mais ser alterado.";
+    $pos_assinatura = $lote['status'] === 'finalizado';
+    if ($pos_assinatura && !usuario_e_admin()) {
+        return "Este lote já foi finalizado e não pode mais ser alterado.";
     }
 
     $conn = get_auth_conn();
@@ -820,47 +1127,10 @@ function remover_bipagem_lote($lote_id, $validacao_id, $usuario) {
     $stmt = $conn->prepare("UPDATE validacoes SET lote_nome = NULL WHERE id = ?");
     $stmt->execute([$validacao_id]);
 
-    registrar_movimentacao_lote($lote_id, 'bipagem_removida', $usuario);
-    log_message('info', "Usuário '$usuario' removeu a bipagem #$validacao_id ({$bipagem['part_number1']} / {$bipagem['part_number2']}) do lote '{$lote['nome']}'");
+    registrar_movimentacao_lote($lote_id, $pos_assinatura ? 'bipagem_removida_admin' : 'bipagem_removida', $usuario);
+    log_message('info', "Usuário '$usuario' removeu a bipagem #$validacao_id ({$bipagem['part_number1']} / {$bipagem['part_number2']}) do lote '{$lote['nome']}'" . ($pos_assinatura ? ' [lote já finalizado - edição admin]' : ''));
 
     return true;
-}
-
-// Liga/desliga leituras para a criação de lote (elegivel_lote). Desabilitadas
-// continuam no histórico de Leituras, mas somem das telas de criar/editar lote
-// e da pool - e, para quem não é admin, somem também da própria tela de
-// Leituras. Ação só de admin, feita em massa em leituras.php; reversível
-// (o admin pode reabilitar as mesmas leituras).
-function definir_elegibilidade_leituras($ids, $elegivel, $usuario) {
-    if (!usuario_e_admin()) {
-        return "Apenas administradores podem alterar leituras.";
-    }
-
-    $ids = array_values(array_unique(array_filter(array_map('intval', (array)$ids), function ($id) {
-        return $id > 0;
-    })));
-    if (empty($ids)) {
-        return "Nenhuma leitura selecionada.";
-    }
-
-    // 0/1 vindos de ternário - seguros para interpolar direto (evita depender
-    // da ordem dos placeholders em relação ao IN).
-    $novo = $elegivel ? 1 : 0;
-    $anterior = $elegivel ? 0 : 1;
-
-    $conn = get_auth_conn();
-    $placeholders = implode(',', array_fill(0, count($ids), '?'));
-    // Só mexe nas que realmente mudam de estado e que ainda não estão num lote.
-    $stmt = $conn->prepare("UPDATE validacoes SET elegivel_lote = $novo WHERE id IN ($placeholders) AND elegivel_lote = $anterior AND lote_nome IS NULL");
-    $stmt->execute($ids);
-    $qtd = $stmt->rowCount();
-
-    if ($qtd > 0) {
-        $verbo = $elegivel ? 'reabilitou' : 'desabilitou';
-        log_message('info', "Admin '$usuario' $verbo $qtd leitura(s) para criação de lote (ids: " . implode(',', $ids) . ")");
-    }
-
-    return $qtd;
 }
 
 // Registra uma movimentação (mudança de status) de um lote, para o log de
@@ -876,9 +1146,9 @@ function registrar_movimentacao_lote($lote_id, $acao, $usuario, $conn = null) {
 // lote (placa, motorista, data, nota, volume). Qualquer usuário logado pode
 // fazer isso, não precisa ser quem criou o lote. Aceita tanto lotes ainda
 // 'criado' (1ª confirmação) quanto 'aguardando_assinatura' (edição antes da
-// assinatura do motorista) - uma vez 'assinado', o lote está travado e nem
-// chega a esta função (ver confirmar_lote.php). Retorna true em caso de
-// sucesso, ou uma string com o erro.
+// assinatura do motorista) - uma vez 'finalizado' (assinatura do líder), o
+// lote está travado e nem chega a esta função (ver confirmar_lote.php).
+// Retorna true em caso de sucesso, ou uma string com o erro.
 function confirmar_dados_lote($lote_id, $usuario, $placa, $motorista, $data_expedicao, $numero_nota, $volume) {
     // Lote vindo de pedido EDI (ver criar_lote_a_partir_de_itens_esperados()):
     // só libera a confirmação depois que a bipagem cobrir a quantidade pedida
@@ -920,6 +1190,54 @@ function confirmar_dados_lote($lote_id, $usuario, $placa, $motorista, $data_expe
     $stmt->execute([$placa, $motorista, $data_expedicao, $numero_nota, $volume, $usuario, $confirmado_em, $lote_id]);
 
     if ($stmt->rowCount() === 0) {
+// Edita os dados de expedição (placa, motorista, data, nota, volume) de um
+// lote JÁ ASSINADO/FINALIZADO - só admin pode chamar (checagem reforçada aqui, além do
+// exigir_admin() em confirmar_lote.php), para corrigir erro de digitação
+// depois que o motorista (ou o líder) já assinou, sem desfazer a assinatura.
+// Diferente de confirmar_dados_lote(), não mexe no status do lote (continua
+// 'assinado' ou 'finalizado') nem exige que esteja em 'criado'/'aguardando_assinatura'.
+// Retorna true em caso de sucesso, ou uma string com o erro.
+function editar_dados_lote_admin($lote_id, $usuario, $placa, $motorista, $data_expedicao, $numero_nota, $volume) {
+    if (!usuario_e_admin()) {
+        return "Apenas administradores podem editar um lote já assinado/finalizado.";
+    }
+
+    $placa = trim($placa);
+    $motorista = trim($motorista);
+    $data_expedicao = trim($data_expedicao);
+    $numero_nota = trim($numero_nota);
+    $volume = trim($volume);
+
+    if ($placa === '' || $motorista === '' || $data_expedicao === '' || $numero_nota === '' || $volume === '') {
+        return "Preencha placa, motorista, data de expedição, número da nota e volume carregado.";
+    }
+
+    $conn = get_auth_conn();
+
+    $stmt_dup = $conn->prepare("SELECT nome FROM lotes WHERE numero_nota = ? AND id != ?");
+    $stmt_dup->execute([$numero_nota, $lote_id]);
+    $lote_duplicado = $stmt_dup->fetchColumn();
+    if ($lote_duplicado !== false) {
+        return "O número da nota \"$numero_nota\" já está em uso pelo lote $lote_duplicado.";
+    }
+
+    $stmt = $conn->prepare("
+        UPDATE lotes
+        SET placa = ?, motorista = ?, data_expedicao = ?, numero_nota = ?, volume = ?
+        WHERE id = ? AND status IN ('assinado', 'finalizado')
+    ");
+    $stmt->execute([$placa, $motorista, $data_expedicao, $numero_nota, $volume, $lote_id]);
+
+    if ($stmt->rowCount() === 0) {
+        return "Este lote não está assinado/finalizado (use a confirmação normal) ou não foi encontrado.";
+    }
+
+    registrar_movimentacao_lote($lote_id, 'editado_admin', $usuario);
+    log_message('info', "Admin '$usuario' editou os dados de expedição do lote #$lote_id já assinado/finalizado.");
+
+    return true;
+}
+
         return "Este lote não está mais aguardando confirmação (pode já ter sido assinado ou processado por outro usuário).";
     }
 
@@ -928,8 +1246,79 @@ function confirmar_dados_lote($lote_id, $usuario, $placa, $motorista, $data_expe
     return true;
 }
 
-// Registra a assinatura do motorista, finalizando e travando o lote.
-// Retorna true em caso de sucesso, ou uma string com o erro.
+// Confirma (ou edita) os dados de expedição de TODOS os lotes de um caminhão
+// de uma vez - placa/motorista/data de expedição são do caminhão (a carga
+// física), não de cada nota, então são digitados uma única vez aqui em vez
+// de repetidos em confirmar_dados_lote() por lote. Volume continua por nota
+// ($volumes_por_lote[$lote_id]), já que cada nota pode carregar uma
+// quantidade diferente.
+//
+// Se qualquer lote do caminhão ainda não tiver a bipagem completa (pedido
+// EDI/XML - ver lote_esperado_completo()), NENHUM lote é confirmado: melhor
+// barrar tudo de uma vez do que deixar o caminhão parcialmente confirmado,
+// o que confundiria o operador na tela de assinatura. Retorna true em caso
+// de sucesso, ou uma string com o erro (incluindo a lista de notas
+// pendentes, se for esse o motivo).
+function confirmar_dados_caminhao($caminhao_id, $usuario, $placa, $motorista, $data_expedicao, array $volumes_por_lote) {
+    $placa = trim($placa);
+    $motorista = trim($motorista);
+    $data_expedicao = trim($data_expedicao);
+
+    if ($placa === '' || $motorista === '' || $data_expedicao === '') {
+        return "Preencha placa, motorista e data de expedição.";
+    }
+
+    $lotes = listar_lotes_do_caminhao($caminhao_id);
+    if (empty($lotes)) {
+        return "Caminhão sem nenhum lote vinculado.";
+    }
+
+    $notas_pendentes = [];
+    foreach ($lotes as $lote) {
+        if (!lote_esperado_completo($lote['id'])) {
+            $notas_pendentes[] = titulo_lote($lote);
+        }
+    }
+    if (!empty($notas_pendentes)) {
+        return "Ainda falta bipagem suficiente nestas notas: " . implode(', ', $notas_pendentes) . ". Complete a bipagem de todas antes de confirmar o caminhão.";
+    }
+
+    $conn = get_auth_conn();
+    $confirmado_em = date('Y-m-d H:i:s');
+
+    $stmt = $conn->prepare("
+        UPDATE caminhoes
+        SET placa = ?, motorista = ?, data_expedicao = ?, confirmado_por = ?, confirmado_em = ?
+        WHERE id = ?
+    ");
+    $stmt->execute([$placa, $motorista, $data_expedicao, $usuario, $confirmado_em, $caminhao_id]);
+
+    // Cada lote é confirmado individualmente reaproveitando confirmar_dados_lote()
+    // (mesma checagem de nota duplicada, mesmo registro de movimentação) - sem
+    // envolver tudo numa única transação: se um lote falhar no meio do loop
+    // (ex.: outro usuário mexeu nele nesse instante), esta tela é reeditável e
+    // pode ser reenviada, então uma falha parcial é recuperável, não catastrófica.
+    $erros = [];
+    foreach ($lotes as $lote) {
+        $volume = trim((string)($volumes_por_lote[$lote['id']] ?? ''));
+        $resultado = confirmar_dados_lote($lote['id'], $usuario, $placa, $motorista, $data_expedicao, $lote['numero_nota'], $volume);
+        if ($resultado !== true) {
+            $erros[] = titulo_lote($lote) . ': ' . $resultado;
+        }
+    }
+
+    if (!empty($erros)) {
+        return "Caminhão atualizado, mas houve erro em algumas notas: " . implode(' | ', $erros);
+    }
+
+    return true;
+}
+
+// Registra a assinatura do motorista. Não trava mais o lote sozinha - falta
+// ainda a assinatura do líder (ver assinar_lote_lider() abaixo) para
+// finalizar de verdade, deixando uma janela para corrigir uma bipagem entre
+// as duas assinaturas caso o líder note algum problema antes de contra-
+// assinar. Retorna true em caso de sucesso, ou uma string com o erro.
 function assinar_lote($lote_id, $usuario, $nome_assinatura, $imagem_base64) {
     $nome_assinatura = trim($nome_assinatura);
 
@@ -959,7 +1348,110 @@ function assinar_lote($lote_id, $usuario, $nome_assinatura, $imagem_base64) {
     return true;
 }
 
-// Exclui um lote ainda não assinado (não concluído). As bipagens que
+// Registra a assinatura do LÍDER (usuário já logado no sistema, diferente do
+// motorista que não tem login - por isso não precisa de um campo de nome
+// separado, o próprio usuário logado já identifica quem assinou em
+// 'finalizado_por'), finalizando e travando o lote de vez. Exige que o
+// motorista já tenha assinado (status 'assinado'). Se o lote pertencer a um
+// caminhão (ver criar_caminhao()), confere também se esse era o último lote
+// pendente do caminhão - se sim, marca o caminhão como 'completo'.
+// Retorna true em caso de sucesso, ou uma string com o erro.
+function assinar_lote_lider($lote_id, $usuario_lider, $imagem_base64) {
+    if (trim((string)$imagem_base64) === '') {
+        return "Assinatura não capturada. Desenhe a assinatura antes de confirmar.";
+    }
+
+    $conn = get_auth_conn();
+    $finalizado_em = date('Y-m-d H:i:s');
+
+    $stmt = $conn->prepare("
+        UPDATE lotes
+        SET status = 'finalizado', lider_assinatura_imagem = ?, finalizado_por = ?, finalizado_em = ?
+        WHERE id = ? AND status = 'assinado'
+    ");
+    $stmt->execute([$imagem_base64, $usuario_lider, $finalizado_em, $lote_id]);
+
+    if ($stmt->rowCount() === 0) {
+        return "Este lote não está mais aguardando assinatura do líder (pode já ter sido finalizado, ou ainda não foi assinado pelo motorista).";
+    }
+
+    registrar_movimentacao_lote($lote_id, 'finalizado', $usuario_lider);
+
+    $lote = buscar_lote($lote_id);
+    if ($lote !== null && $lote['caminhao_id'] !== null) {
+        atualizar_status_caminhao_se_pronto((int)$lote['caminhao_id']);
+    }
+
+    return true;
+}
+
+// Assina de uma vez TODOS os lotes (notas) de um caminhão com uma única
+// assinatura do motorista - o motorista assina uma vez só, e a mesma imagem
+// vale para cada nota do caminhão. Exige que todos os lotes estejam
+// 'aguardando_assinatura'; é tudo ou nada (transação), para não deixar o
+// caminhão com metade das notas assinadas. Reaproveita assinar_lote() por
+// lote (mesma checagem de status e mesmo registro de movimentação).
+// Retorna true em caso de sucesso, ou uma string com o erro.
+function assinar_caminhao($caminhao_id, $usuario, $imagem_base64) {
+    $caminhao = buscar_caminhao($caminhao_id);
+    if ($caminhao === null) {
+        return "Caminhão não encontrado.";
+    }
+    $lotes = listar_lotes_do_caminhao($caminhao_id);
+    if (empty($lotes)) {
+        return "Caminhão sem nenhum lote vinculado.";
+    }
+    foreach ($lotes as $lote) {
+        if ($lote['status'] !== 'aguardando_assinatura') {
+            return "A nota " . titulo_lote($lote) . " não está aguardando assinatura (pode já ter sido assinada, ou ainda não foi confirmada).";
+        }
+    }
+
+    $conn = get_auth_conn();
+    $conn->beginTransaction();
+    foreach ($lotes as $lote) {
+        $resultado = assinar_lote($lote['id'], $usuario, $caminhao['motorista'], $imagem_base64);
+        if ($resultado !== true) {
+            $conn->rollBack();
+            return $resultado;
+        }
+    }
+    $conn->commit();
+    log_message('info', "Caminhão #$caminhao_id: " . count($lotes) . " nota(s) assinada(s) pelo motorista com uma única assinatura (usuário '$usuario')");
+
+    return true;
+}
+
+// Mesma ideia de assinar_caminhao(), para a assinatura do LÍDER: uma única
+// assinatura finaliza todas as notas do caminhão. Exige todos os lotes
+// 'assinado' (pelo motorista); tudo ou nada.
+function assinar_caminhao_lider($caminhao_id, $usuario_lider, $imagem_base64) {
+    $lotes = listar_lotes_do_caminhao($caminhao_id);
+    if (empty($lotes)) {
+        return "Caminhão sem nenhum lote vinculado.";
+    }
+    foreach ($lotes as $lote) {
+        if ($lote['status'] !== 'assinado') {
+            return "A nota " . titulo_lote($lote) . " não está aguardando a assinatura do líder (ainda não assinada pelo motorista, ou já finalizada).";
+        }
+    }
+
+    $conn = get_auth_conn();
+    $conn->beginTransaction();
+    foreach ($lotes as $lote) {
+        $resultado = assinar_lote_lider($lote['id'], $usuario_lider, $imagem_base64);
+        if ($resultado !== true) {
+            $conn->rollBack();
+            return $resultado;
+        }
+    }
+    $conn->commit();
+    log_message('info', "Caminhão #$caminhao_id: " . count($lotes) . " nota(s) finalizada(s) pelo líder '$usuario_lider' com uma única assinatura");
+
+    return true;
+}
+
+// Exclui um lote ainda não finalizado (não concluído). As bipagens que
 // pertenciam a ele voltam a ficar livres (lote_nome = NULL), disponíveis
 // para entrar em outro lote - a exclusão remove só o agrupamento, não as
 // bipagens em si. Permissão: o líder que criou o lote pode excluí-lo; o
@@ -972,8 +1464,8 @@ function excluir_lote($lote_id, $usuario, $eh_admin) {
     if ($lote === null) {
         return "Lote não encontrado.";
     }
-    if ($lote['status'] === 'assinado') {
-        return "Este lote já foi assinado (concluído) e não pode mais ser excluído.";
+    if ($lote['status'] === 'finalizado') {
+        return "Este lote já foi finalizado (concluído) e não pode mais ser excluído.";
     }
     if (!$eh_admin && $lote['usuario'] !== $usuario) {
         return "Você só pode excluir lotes criados por você.";
@@ -996,12 +1488,37 @@ function excluir_lote($lote_id, $usuario, $eh_admin) {
     return true;
 }
 
+// Marca/desmarca uma bipagem como elegível para entrar em lote
+// ('elegivel_lote' - ver Expedicao.php), sem excluí-la: ela continua
+// existindo e aparecendo em leituras.php/dashboard.php, só some das telas de
+// criação/edição de lote (lotes.php, lote_bipagens.php) enquanto estiver
+// desmarcada. Uso: admin quer tirar uma bipagem de circulação para montagem
+// de lote (ex: erro de operação, peça retida) sem mexer no histórico.
+// Só se aplica a bipagens ainda livres (sem lote) - uma vez em um lote, a
+// elegibilidade não é mais relevante para ela. Retorna true em caso de
+// sucesso, ou uma string com o erro.
+function definir_elegibilidade_lote($id, $elegivel, $usuario) {
+    $conn = get_auth_conn();
+    $stmt = $conn->prepare("UPDATE validacoes SET elegivel_lote = ? WHERE id = ? AND lote_nome IS NULL AND resultado = 'LIBERADO'");
+    $stmt->execute([$elegivel ? 1 : 0, (int)$id]);
+
+    if ($stmt->rowCount() === 0) {
+        return "Bipagem não encontrada, ou não está mais livre (sem lote) e liberada.";
+    }
+
+    $acao = $elegivel ? 'reincluiu' : 'ocultou';
+    log_message('info', "Usuário '$usuario' $acao a bipagem #{$id} da criação de lote (elegivel_lote = " . ($elegivel ? 1 : 0) . ")");
+
+    return true;
+}
+
 // Rótulo (texto + classe de badge) exibido para o status de um lote.
 // Compartilhado por dashboard.php e lote_bipagens.php.
 function rotulo_status_lote($status) {
     switch ($status) {
         case 'aguardando_assinatura': return ['Aguardando Assinatura', 'bg-primary'];
         case 'assinado': return ['Assinado', 'bg-success'];
+        case 'finalizado': return ['Finalizado', 'bg-dark'];
         default: return ['Criado', 'bg-secondary'];
     }
 }
@@ -1011,7 +1528,11 @@ function rotulo_status_lote($status) {
 function rotulo_acao_movimentacao($acao) {
     switch ($acao) {
         case 'confirmado': return ['Dados de expedição confirmados', 'bg-primary'];
+        case 'editado_admin': return ['Dados editados por admin (pós-assinatura)', 'bg-dark'];
+        case 'bipagem_adicionada_admin': return ['Bipagem(ns) adicionada(s) por admin (pós-assinatura)', 'bg-dark'];
+        case 'bipagem_removida_admin': return ['Bipagem removida por admin (pós-assinatura)', 'bg-dark'];
         case 'assinado': return ['Assinado pelo motorista', 'bg-success'];
+        case 'finalizado': return ['Assinado pelo líder (finalizado)', 'bg-dark'];
         case 'bipagem_adicionada': return ['Bipagem(ns) adicionada(s)', 'bg-info'];
         case 'bipagem_removida': return ['Bipagem removida', 'bg-warning text-dark'];
         default: return ['Lote criado', 'bg-secondary'];
