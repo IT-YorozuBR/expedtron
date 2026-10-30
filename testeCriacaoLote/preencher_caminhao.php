@@ -22,6 +22,12 @@ if ($caminhao['status'] !== 'aberto' || !empty($caminhao['placa'])) {
     exit;
 }
 
+if (($motivo_fila = motivo_fila_qr_bloqueada($caminhao_id)) !== null) {
+    $_SESSION['aviso'] = $motivo_fila;
+    header('Location: dashboard.php');
+    exit;
+}
+
 $lotes_do_caminhao = listar_lotes_do_caminhao($caminhao_id);
 
 // Monta a sugestão: [lote_id => ['lote' => ..., 'pns' => [pn => ['falta' => n, 'bipagens' => [...]]]]]

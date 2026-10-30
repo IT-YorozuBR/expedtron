@@ -175,6 +175,14 @@ if (isset($_GET['exportar'])) {
     exportar_xlsx_multiplas_planilhas(['Lotes Finalizados' => $linhas_exp], $filename_exp);
 }
 
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'fila_qr' && usuario_e_admin()) {
+    $ativar = ($_POST['ativar'] ?? '') === '1';
+    definir_fila_qr($ativar, usuario_logado());
+    $_SESSION['sucesso'] = "Regra da fila da cancela " . ($ativar ? 'ligada' : 'desligada') . ".";
+    header('Location: dashboard.php');
+    exit;
+}
+
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'excluir_lote') {
     $resultado = excluir_lote((int)($_POST['id'] ?? 0), usuario_logado(), usuario_e_admin());
     if ($resultado === true) {
@@ -261,11 +269,16 @@ $pg = paginacao_calcular($total_lotes, $opcoes_tamanho_pagina, 20);
 // Só bipagens LIBERADAS entram em lote (ver criar_lote() em auth.php), então
 // basta contar o total - não há "liberados/rejeitados" para distinguir aqui.
 //
-// Ordenação: agrupado por status, na ordem do fluxo do lote (criado ->
-// aguardando_assinatura -> assinado), e dentro de cada grupo por data mais
-// recente primeiro - assim os lotes que ainda precisam de ação (criado,
-// aguardando_assinatura) aparecem antes dos já concluídos (assinado), o que
-// facilita achar o que falta fazer sem precisar filtrar.
+// Ordenação: agrupado por status e, dentro de cada grupo, por data mais
+// recente primeiro. Quem está na etapa de coletar a assinatura do motorista
+// (aguardando_assinatura) fica no topo, seguido de quem espera a assinatura
+// do líder (assinado) e os caminhões prontos para finalizar (lotes finalizados
+// de caminhão 'pronto' ou 'completo' com o QR de fechar ainda disponível), pois
+// é o que precisa ser achado rápido; depois vêm os
+// criados e, por fim, os finalizados já concluídos.
+// Exceção: assim que outro caminhão é liberado para abrir, o QR de fechar dos
+// anteriores fica suspenso (fechar_qr_suspenso()) e eles vão para o fim da lista.
+$rank_fechar_disponivel = empty(caminhoes_liberados_para_abrir()) ? 3 : 99;
 $stmt_lotes = $conn->prepare("
     SELECT l.*,
            COUNT(v.id) AS total
@@ -275,11 +288,17 @@ $stmt_lotes = $conn->prepare("
     GROUP BY l.id
     ORDER BY
         CASE l.status
-            WHEN 'criado' THEN 1
-            WHEN 'aguardando_assinatura' THEN 2
-            WHEN 'assinado' THEN 3
-            WHEN 'finalizado' THEN 4
-            ELSE 5
+            WHEN 'aguardando_assinatura' THEN 1
+            WHEN 'assinado' THEN 2
+            WHEN 'finalizado' THEN
+                CASE WHEN EXISTS (SELECT 1 FROM caminhoes c WHERE c.id = l.caminhao_id AND c.status = 'pronto')
+                     THEN 3
+                     WHEN EXISTS (SELECT 1 FROM caminhoes c WHERE c.id = l.caminhao_id
+                         AND c.status = 'completo' AND c.id >= " . FILA_QR_PRIMEIRO_CAMINHAO . " AND c.qr_finalizado_em IS NULL)
+                     THEN $rank_fechar_disponivel
+                     ELSE 5 END
+            WHEN 'criado' THEN 4
+            ELSE 6
         END,
         l.criado_em DESC
     LIMIT ? OFFSET ?
@@ -470,6 +489,34 @@ $caminhoes_ja_exibidos = [];
         .caminhao-header.caminhao-completo td {
             background-color: #d4edda;
         }
+        .caminhao-header.caminhao-preenchido td {
+            background-color: #d9effa;
+        }
+        /* Carregamento em andamento (caminhão ainda não finalizado): barra azul à
+           esquerda do cabeçalho e das notas dele. */
+        .cam-andamento td:first-child {
+            box-shadow: inset 8px 0 0 #0d6efd;
+        }
+        .caminhao-header.cam-andamento td:first-child {
+            box-shadow: inset 12px 0 0 #0d6efd;
+        }
+        /* Botão de abrir a cancela em destaque. */
+        .btn-abrir-destaque {
+            font-weight: 700;
+            font-size: 1rem;
+            padding: .35rem 1.1rem;
+            box-shadow: 0 0 0 0 rgba(25, 135, 84, .7);
+            animation: pulso-abrir 1.6s infinite;
+        }
+        @keyframes pulso-abrir {
+            70% { box-shadow: 0 0 0 10px rgba(25, 135, 84, 0); }
+            100% { box-shadow: 0 0 0 0 rgba(25, 135, 84, 0); }
+        }
+        .selo-preenchido {
+            background-color: #8fd0f0;
+            color: #0b4a6b;
+            font-size: .8rem;
+        }
         .lote-subrow td:first-child {
             padding-left: 2rem;
         }
@@ -483,11 +530,21 @@ $caminhoes_ja_exibidos = [];
                 <div style="color:#bdc3c7;">Logado como: <?php echo htmlspecialchars(usuario_logado()); ?></div>
             </div>
             <div>
+                <?php if (usuario_e_admin()): ?>
+                <form method="POST" class="d-inline me-2" title="Quando ligada, não deixa preencher um caminhão enquanto outro tem QR para gerar (a partir do caminhão #<?php echo FILA_QR_PRIMEIRO_CAMINHAO; ?>)">
+                    <input type="hidden" name="action" value="fila_qr">
+                    <input type="hidden" name="ativar" value="<?php echo fila_qr_ativa() ? '0' : '1'; ?>">
+                    <button type="submit" class="btn btn-<?php echo fila_qr_ativa() ? 'warning' : 'outline-light'; ?>">
+                        <i class="fas fa-lock"></i> Fila da cancela: <?php echo fila_qr_ativa() ? 'LIGADA' : 'desligada'; ?>
+                    </button>
+                </form>
+                <?php endif; ?>
                 <a href="lotes.php" class="btn btn-outline-light me-2"><i class="fas fa-boxes"></i> Criar Lote</a>
                 <a href="leituras.php" class="btn btn-outline-light me-2"><i class="fas fa-list-check"></i> Leituras</a>
                 <a href="partnumbers_duplos.php" class="btn btn-outline-light me-2"><i class="fas fa-copy"></i> Etiqueta Dupla</a>
                 <?php if (usuario_e_admin()): ?>
                 <a href="clientes_partnumbers.php" class="btn btn-outline-light me-2"><i class="fas fa-tags"></i> Cliente / Part Number</a>
+                <a href="linha_do_tempo.php" class="btn btn-outline-light me-2"><i class="fas fa-timeline"></i> Linha do Tempo</a>
                 <?php endif; ?>
                 <a href="Expedicao.php" class="btn btn-outline-light me-2"><i class="fas fa-arrow-left"></i> Voltar</a>
                 <a href="logout.php" class="btn btn-outline-light"><i class="fas fa-sign-out-alt"></i> Sair</a>
@@ -639,9 +696,41 @@ $caminhoes_ja_exibidos = [];
                         $info_caminhao = $caminhoes_info[$lote['caminhao_id']];
                         list($rotulo_status_cam, $classe_status_cam) = rotulo_status_caminhao($info_caminhao['caminhao']['status']);
                         $eh_completo_cam = $info_caminhao['caminhao']['status'] === 'completo';
+                        // Quando cada QR foi gerado pela 1ª vez (vazio = ainda não gerado).
+                        $stmt_qr_gerado = $conn->prepare("SELECT acao, MIN(gerado_em) FROM caminhao_qr_logs WHERE caminhao_id = ? AND acao IN ('ABRIR', 'FECHAR') GROUP BY acao");
+                        $stmt_qr_gerado->execute([(int)$lote['caminhao_id']]);
+                        $qr_gerado_cam = $stmt_qr_gerado->fetchAll(PDO::FETCH_KEY_PAIR);
                     ?>
-                    <tr class="caminhao-header<?php echo $eh_completo_cam ? ' caminhao-completo' : ''; ?>">
+                    <tr class="caminhao-header<?php echo $eh_completo_cam ? ' caminhao-completo' : ' cam-andamento'; ?><?php echo (!$eh_completo_cam && $info_caminhao['caminhao']['status'] === 'aberto' && empty($info_caminhao['caminhao']['placa']) && $info_caminhao['todas_completas']) ? ' caminhao-preenchido' : ''; ?>">
                         <td colspan="11">
+                            <?php if (usuario_e_admin()): ?>
+                            <?php /* Botões de admin ficam à parte (à direita), sempre liberados em qualquer estado;
+                                     os botões normais, ao lado do nome, seguem as mesmas regras do líder. */ ?>
+                            <span class="float-end border rounded px-2 py-1 bg-white" title="Atalhos de admin: liberados em qualquer estado do caminhão">
+                                <small class="text-muted fw-bold me-1"><i class="fas fa-user-shield"></i> Admin</small>
+                                <a href="qr_cancela.php?id=<?php echo (int)$lote['caminhao_id']; ?>&acao=ABRIR" class="btn btn-sm btn-outline-dark" title="Admin: ver/gerar QR de abrir<?php echo isset($qr_gerado_cam['ABRIR']) ? ' (já gerado em ' . htmlspecialchars($qr_gerado_cam['ABRIR']) . ')' : ' (ainda não gerado)'; ?>">
+                                    <i class="fas fa-qrcode"></i> Abrir<?php echo isset($qr_gerado_cam['ABRIR']) ? ' <i class="fas fa-check text-success"></i>' : ''; ?>
+                                </a>
+                                <a href="qr_cancela.php?id=<?php echo (int)$lote['caminhao_id']; ?>&acao=FECHAR" class="btn btn-sm btn-outline-danger" title="Admin: ver/gerar QR de fechar<?php echo isset($qr_gerado_cam['FECHAR']) ? ' (já gerado em ' . htmlspecialchars($qr_gerado_cam['FECHAR']) . ')' : ' (ainda não gerado)'; ?>">
+                                    <i class="fas fa-qrcode"></i> Fechar<?php echo isset($qr_gerado_cam['FECHAR']) ? ' <i class="fas fa-check text-success"></i>' : ''; ?>
+                                </a>
+                            </span>
+                            <?php endif; ?>
+                            <?php if ($eh_completo_cam && empty($info_caminhao['caminhao']['qr_finalizado_em']) && fechar_qr_suspenso((int)$lote['caminhao_id'])): ?>
+                            <span class="d-inline-block me-2" title="Outro caminhão já foi liberado para abrir - o QR de fechar deste não está mais disponível">
+                                <button type="button" class="btn btn-sm btn-danger" disabled>
+                                    <i class="fas fa-qrcode"></i> Fechar
+                                </button>
+                            </span>
+                            <?php elseif ($eh_completo_cam && empty($info_caminhao['caminhao']['qr_finalizado_em'])): ?>
+                            <a href="qr_cancela.php?id=<?php echo (int)$lote['caminhao_id']; ?>&acao=FECHAR" class="btn btn-sm btn-danger me-2" title="Gerar QR para fechar a cancela<?php echo isset($qr_gerado_cam['FECHAR']) ? ' (já gerado em ' . htmlspecialchars($qr_gerado_cam['FECHAR']) . ')' : ''; ?>">
+                                <i class="fas fa-qrcode"></i> Fechar<?php echo isset($qr_gerado_cam['FECHAR']) ? ' <i class="fas fa-check"></i>' : ''; ?>
+                            </a>
+                            <?php elseif ($info_caminhao['todas_completas'] && empty($info_caminhao['caminhao']['qr_finalizado_em'])): ?>
+                            <a href="qr_cancela.php?id=<?php echo (int)$lote['caminhao_id']; ?>&acao=ABRIR" class="btn btn-success me-2 btn-abrir-destaque" title="Gerar QR para abrir a cancela (todas as notas completas)<?php echo isset($qr_gerado_cam['ABRIR']) ? ' (já gerado em ' . htmlspecialchars($qr_gerado_cam['ABRIR']) . ')' : ''; ?>">
+                                <i class="fas fa-qrcode"></i> Abrir<?php echo isset($qr_gerado_cam['ABRIR']) ? ' <i class="fas fa-check"></i>' : ''; ?>
+                            </a>
+                            <?php endif; ?>
                             <i class="fas fa-truck"></i> <?php echo htmlspecialchars(titulo_caminhao((int)$lote['caminhao_id'])); ?>
                             <span class="badge <?php echo $classe_status_cam; ?> ms-1"><?php echo htmlspecialchars($rotulo_status_cam); ?></span>
                             <span class="badge bg-light text-dark border ms-1">
@@ -658,9 +747,15 @@ $caminhoes_ja_exibidos = [];
                             <a href="upload_xml.php?caminhao_id=<?php echo (int)$lote['caminhao_id']; ?>" class="btn btn-sm btn-outline-primary ms-2" title="Esqueceu uma nota? Adicione outro XML a este caminhão">
                                 <i class="fas fa-plus"></i> Adicionar Nota
                             </a>
+                            <?php if ($info_caminhao['todas_completas']): ?>
+                            <span class="badge selo-preenchido ms-2" title="Todas as notas estão com a bipagem completa">
+                                <i class="fas fa-circle-check"></i> Tudo preenchido
+                            </span>
+                            <?php else: ?>
                             <a href="preencher_caminhao.php?id=<?php echo (int)$lote['caminhao_id']; ?>" class="btn btn-sm btn-outline-success ms-2" title="Vincula automaticamente as bipagens mais recentes a todas as notas">
                                 <i class="fas fa-wand-magic-sparkles"></i> Preencher Todos
                             </a>
+                            <?php endif; ?>
                             <?php if ($info_caminhao['todas_completas']): ?>
                             <a href="confirmar_caminhao.php?id=<?php echo (int)$lote['caminhao_id']; ?>" class="btn btn-sm btn-primary ms-2">
                                 <i class="fas fa-clipboard-check"></i> Confirmar Dados do Caminhão
@@ -698,7 +793,7 @@ $caminhoes_ja_exibidos = [];
                         </td>
                     </tr>
                     <?php endif; ?>
-                    <tr class="linha-lote status-<?php echo htmlspecialchars($lote['status']); ?><?php echo $lote['caminhao_id'] !== null ? ' lote-subrow' : ''; ?>">
+                    <tr class="linha-lote status-<?php echo htmlspecialchars($lote['status']); ?><?php echo $lote['caminhao_id'] !== null ? ' lote-subrow' : ''; ?><?php echo ($lote['caminhao_id'] !== null && ($caminhoes_info[$lote['caminhao_id']]['caminhao']['status'] ?? '') !== 'completo') ? ' cam-andamento' : ''; ?>">
                         <td>
                             <span class="lote-nome"><i class="fas fa-box"></i> <?php echo htmlspecialchars(titulo_lote($lote)); ?></span>
                             <?php if (titulo_lote($lote) !== $lote['nome']): ?>

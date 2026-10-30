@@ -220,6 +220,38 @@ function get_auth_conn() {
         }
     }
 
+    // Cancela física: ciclo de QR codes "ABRIR <id>" / "FECHAR <id>" lidos pelo
+    // CLP. 'qr_ciclo_id' é o id único do ciclo do caminhão (gerado na 1ª vez
+    // que um QR é emitido, nunca reaproveitado - índice único abaixo).
+    // 'caminhao_qr_logs' registra cada emissão de QR para rastreabilidade.
+    if (!in_array('qr_ciclo_id', $nomes_colunas_caminhoes, true)) {
+        $conn->exec("ALTER TABLE caminhoes ADD COLUMN qr_ciclo_id TEXT");
+    }
+    if (!in_array('qr_finalizado_em', $nomes_colunas_caminhoes, true)) {
+        $conn->exec("ALTER TABLE caminhoes ADD COLUMN qr_finalizado_em TEXT");
+    }
+    $conn->exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_caminhoes_qr_ciclo_id ON caminhoes(qr_ciclo_id) WHERE qr_ciclo_id IS NOT NULL");
+    $conn->exec("CREATE TABLE IF NOT EXISTS caminhao_qr_logs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        caminhao_id INTEGER NOT NULL,
+        acao TEXT NOT NULL,
+        ciclo_id TEXT NOT NULL,
+        conteudo TEXT NOT NULL,
+        usuario TEXT NOT NULL,
+        gerado_em TEXT NOT NULL
+    )");
+    $conn->exec("CREATE INDEX IF NOT EXISTS idx_caminhao_qr_logs_caminhao ON caminhao_qr_logs(caminhao_id)");
+    $nomes_colunas_qr_logs = array_column($conn->query("PRAGMA table_info(caminhao_qr_logs)")->fetchAll(PDO::FETCH_ASSOC), 'name');
+    if (!in_array('observacao', $nomes_colunas_qr_logs, true)) {
+        $conn->exec("ALTER TABLE caminhao_qr_logs ADD COLUMN observacao TEXT");
+    }
+    // 'evento' distingue a 1ª emissão do QR ('GERADO') das vezes em que a tela
+    // foi aberta de novo para o mesmo código ('REEXIBIDO') e do encerramento
+    // do ciclo ('ENCERRADO'). Linhas antigas ficam NULL.
+    if (!in_array('evento', $nomes_colunas_qr_logs, true)) {
+        $conn->exec("ALTER TABLE caminhao_qr_logs ADD COLUMN evento TEXT");
+    }
+
     // Itens esperados de um lote criado a partir de um pedido EDI (ver
     // upload_edi.php): quantidade pedida por part number, para comparar com o
     // que foi efetivamente bipado (ver progresso_itens_esperados_lote()) antes
@@ -739,6 +771,226 @@ function finalizar_caminhao($caminhao_id, $usuario) {
     return true;
 }
 
+// Todas as notas do caminhão com bipagem completa? Condição para liberar o
+// QR de ABRIR a cancela.
+function caminhao_todas_notas_completas($caminhao_id) {
+    $lotes = listar_lotes_do_caminhao($caminhao_id);
+    if (empty($lotes)) {
+        return false;
+    }
+    foreach ($lotes as $lote) {
+        if (!lote_esperado_completo($lote['id'])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Gera (e registra em caminhao_qr_logs) o conteúdo do QR da cancela:
+// "ABRIR <ciclo>" ou "FECHAR <ciclo>". O id do ciclo é criado na primeira
+// emissão e é o mesmo para ABRIR e FECHAR do mesmo caminhão; cada caminhão
+// tem o seu, e nunca se repete (índice único em caminhoes + conferência no
+// histórico de logs). ABRIR exige todas as notas completas; FECHAR exige o
+// caminhão finalizado ('completo') e que o ABRIR já tenha sido emitido.
+// $admin_override (só admin): ignora essas travas, para contornar algum
+// problema. $novo_ciclo (só admin): descarta o id atual e cria um novo, usado
+// por ABRIR e FECHAR dali em diante; o id antigo continua no histórico.
+// Retorna ['conteudo'=>..., 'ciclo_id'=>...] ou uma string com o motivo da recusa.
+function gerar_qr_cancela($caminhao_id, $acao, $usuario, $admin_override = false, $novo_ciclo = false) {
+    $acao = strtoupper($acao);
+    if (!in_array($acao, ['ABRIR', 'FECHAR'], true)) {
+        return "Ação inválida.";
+    }
+    if (($admin_override || $novo_ciclo) && !usuario_e_admin()) {
+        return "Apenas administradores podem gerar um QR fora das regras ou trocar o código.";
+    }
+    $caminhao = buscar_caminhao($caminhao_id);
+    if ($caminhao === null) {
+        return "Caminhão não encontrado.";
+    }
+    if (!$admin_override) {
+        if ($acao === 'ABRIR' && !empty($caminhao['qr_finalizado_em'])) {
+            return "O QR de abertura deste caminhão não está mais disponível: outro carregamento foi iniciado em {$caminhao['qr_finalizado_em']}.";
+        }
+        if ($acao === 'ABRIR' && !caminhao_todas_notas_completas($caminhao_id)) {
+            return "O QR de abertura só é liberado quando todas as notas do caminhão estão com a bipagem completa.";
+        }
+        if ($acao === 'FECHAR') {
+            if ($caminhao['status'] !== 'completo') {
+                return "O QR de fechamento só é liberado depois de finalizar o caminhão.";
+            }
+            // Sem ciclo ainda (ABRIR nunca emitido): o FECHAR gera o id do ciclo.
+            if (!empty($caminhao['qr_finalizado_em'])) {
+                return "O QR de fechamento deste caminhão não está mais disponível: outro carregamento foi iniciado em {$caminhao['qr_finalizado_em']}.";
+            }
+            if (fechar_qr_suspenso($caminhao_id)) {
+                return "O QR de fechamento deste caminhão não está mais disponível: outro caminhão já foi liberado para abrir.";
+            }
+        }
+    }
+
+    $conn = get_auth_conn();
+    $ciclo_id = $caminhao['qr_ciclo_id'];
+    $observacao = $admin_override ? 'admin' : '';
+    $iniciou_carregamento = empty($ciclo_id);
+    if (empty($ciclo_id) || $novo_ciclo) {
+        $ciclo_id = null;
+        for ($i = 0; $i < 10; $i++) {
+            $candidato = strtoupper(bin2hex(random_bytes(5)));
+            // Nunca reaproveita um id já emitido, mesmo de um ciclo descartado.
+            $stmt = $conn->prepare("SELECT 1 FROM caminhao_qr_logs WHERE ciclo_id = ?");
+            $stmt->execute([$candidato]);
+            if ($stmt->fetchColumn()) {
+                continue;
+            }
+            try {
+                $conn->prepare("UPDATE caminhoes SET qr_ciclo_id = ? WHERE id = ?")->execute([$candidato, $caminhao_id]);
+            } catch (PDOException $e) {
+                continue; // colisão no índice único: tenta outro
+            }
+            $ciclo_id = $candidato;
+            break;
+        }
+        if ($ciclo_id === null) {
+            return "Não foi possível gerar o id único do ciclo.";
+        }
+        if ($novo_ciclo) {
+            $observacao = 'novo código (admin)';
+            // Código novo é reemissão: volta a valer para o líder também.
+            $conn->prepare("UPDATE caminhoes SET qr_finalizado_em = NULL WHERE id = ?")->execute([$caminhao_id]);
+        }
+    }
+    // Primeiro QR deste caminhão (ABRIR, ou FECHAR se o ABRIR foi pulado) =
+    // carregamento novo começando: o QR de FECHAR dos anteriores deixa de ser
+    // disponibilizado.
+    if ($iniciou_carregamento) {
+        encerrar_qr_cancela_anteriores($caminhao_id, $usuario);
+    }
+
+    $conteudo = $acao . ' ' . $ciclo_id;
+    // Mesmo código já emitido antes = a tela foi só aberta de novo.
+    $stmt = $conn->prepare("SELECT 1 FROM caminhao_qr_logs WHERE ciclo_id = ? AND acao = ? AND evento IN ('GERADO', 'REEXIBIDO') LIMIT 1");
+    $stmt->execute([$ciclo_id, $acao]);
+    $evento = $stmt->fetchColumn() ? 'REEXIBIDO' : 'GERADO';
+    $conn->prepare("INSERT INTO caminhao_qr_logs (caminhao_id, acao, ciclo_id, conteudo, usuario, gerado_em, observacao, evento) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+        ->execute([$caminhao_id, $acao, $ciclo_id, $conteudo, $usuario, date('Y-m-d H:i:s'), $observacao, $evento]);
+    log_message('info', "Usuário '$usuario' gerou o QR da cancela '$conteudo' para o caminhão #$caminhao_id" . ($observacao !== '' ? " ($observacao)" : '') . ".");
+
+    return ['conteudo' => $conteudo, 'ciclo_id' => $ciclo_id];
+}
+
+// Encerra o ciclo da cancela dos caminhões já finalizados cujo QR de FECHAR
+// ainda estava disponível, quando outro carregamento é iniciado (o QR de
+// ABRIR de $novo_caminhao_id foi gerado pela primeira vez). Tira o QR de
+// FECHAR de circulação para líderes (o admin continua vendo) e registra o
+// encerramento de cada um em caminhao_qr_logs.
+function encerrar_qr_cancela_anteriores($novo_caminhao_id, $usuario) {
+    $conn = get_auth_conn();
+    $stmt = $conn->prepare("SELECT id, qr_ciclo_id FROM caminhoes WHERE id != ? AND status = 'completo' AND qr_ciclo_id IS NOT NULL AND qr_finalizado_em IS NULL");
+    $stmt->execute([$novo_caminhao_id]);
+    $agora = date('Y-m-d H:i:s');
+    foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $cam) {
+        $conn->prepare("UPDATE caminhoes SET qr_finalizado_em = ? WHERE id = ?")->execute([$agora, $cam['id']]);
+        $conn->prepare("INSERT INTO caminhao_qr_logs (caminhao_id, acao, ciclo_id, conteudo, usuario, gerado_em, observacao, evento) VALUES (?, 'FINALIZAR', ?, ?, ?, ?, ?, 'ENCERRADO')")
+            ->execute([$cam['id'], $cam['qr_ciclo_id'], "FINALIZAR {$cam['qr_ciclo_id']}", $usuario, $agora, "ciclo encerrado: próximo carregamento (caminhão #$novo_caminhao_id)"]);
+        log_message('info', "Ciclo da cancela '{$cam['qr_ciclo_id']}' do caminhão #{$cam['id']} encerrado: caminhão #$novo_caminhao_id iniciou o carregamento.");
+    }
+}
+
+// Caminhões já liberados para ABRIR (todas as notas completas) mas cujo QR de
+// ABRIR ainda não foi gerado, ou seja, a vez de um novo carregamento. Enquanto
+// existir algum, o QR de FECHAR dos caminhões anteriores fica suspenso (ver
+// fechar_qr_suspenso()) - antes mesmo de o ABRIR ser gerado, que é quando o
+// ciclo antigo é de fato encerrado (encerrar_qr_cancela_anteriores()).
+// Só vale a partir de FILA_QR_PRIMEIRO_CAMINHAO.
+function caminhoes_liberados_para_abrir() {
+    static $ids = null;
+    if ($ids !== null) {
+        return $ids;
+    }
+    $ids = [];
+    $stmt = get_auth_conn()->prepare("SELECT id FROM caminhoes WHERE id >= ? AND status != 'completo' AND (qr_ciclo_id IS NULL OR qr_ciclo_id = '') ORDER BY id ASC");
+    $stmt->execute([FILA_QR_PRIMEIRO_CAMINHAO]);
+    foreach ($stmt->fetchAll(PDO::FETCH_COLUMN) as $id) {
+        if (caminhao_todas_notas_completas((int)$id)) {
+            $ids[] = (int)$id;
+        }
+    }
+    return $ids;
+}
+
+// O QR de FECHAR do caminhão $caminhao_id está suspenso porque outro caminhão
+// já está liberado para abrir?
+function fechar_qr_suspenso($caminhao_id) {
+    foreach (caminhoes_liberados_para_abrir() as $id) {
+        if ($id !== (int)$caminhao_id) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// ===== FILA DA CANCELA =====
+// Regra opcional (switch de admin, 'fila_qr_ativa', desligada por padrão):
+// enquanto algum caminhão completo ainda não teve o QR de FECHAR gerado, não
+// dá para vincular bipagens a outro caminhão. Só valem caminhões a partir de
+// FILA_QR_PRIMEIRO_CAMINHAO (os anteriores nunca geraram QR).
+const FILA_QR_PRIMEIRO_CAMINHAO = 21;
+
+function fila_qr_ativa() {
+    return config_get('fila_qr_ativa', '0') === '1';
+}
+
+function definir_fila_qr($ativa, $usuario) {
+    config_set('fila_qr_ativa', $ativa ? '1' : '0', $usuario);
+    log_message('info', "Admin '$usuario' " . ($ativa ? 'LIGOU' : 'DESLIGOU') . " a regra da fila da cancela (bloquear preenchimento com QR pendente).");
+}
+
+// Primeiro caminhão (que não seja $excluir_id) que ainda segura a fila, ou
+// null. Um caminhão segura a fila desde que fica com todas as notas completas
+// até o QR de FECHAR ser gerado (abrir só o ABRIR não libera). Não segura
+// mais se o ciclo foi encerrado (qr_finalizado_em). Devolve
+// ['id'=>..., 'qr'=>'ABRIR'|'FECHAR'] com o próximo QR que falta gerar.
+function caminhao_com_qr_pendente($excluir_id = 0) {
+    $conn = get_auth_conn();
+    $stmt = $conn->prepare("SELECT * FROM caminhoes WHERE id >= ? AND id != ? ORDER BY id ASC");
+    $stmt->execute([FILA_QR_PRIMEIRO_CAMINHAO, (int)$excluir_id]);
+    $stmt_fechar = $conn->prepare("SELECT COUNT(*) FROM caminhao_qr_logs WHERE caminhao_id = ? AND acao = 'FECHAR'");
+    foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $cam) {
+        if (!empty($cam['qr_finalizado_em'])) {
+            continue;
+        }
+        $stmt_fechar->execute([$cam['id']]);
+        if ((int)$stmt_fechar->fetchColumn() > 0) {
+            continue;
+        }
+        if ($cam['status'] === 'completo' || caminhao_todas_notas_completas((int)$cam['id'])) {
+            return ['id' => (int)$cam['id'], 'qr' => empty($cam['qr_ciclo_id']) ? 'ABRIR' : 'FECHAR'];
+        }
+    }
+    return null;
+}
+
+// Motivo (string) pelo qual NÃO se pode vincular bipagens ao caminhão
+// $caminhao_id agora, ou null se pode. Admin nunca é barrado.
+function motivo_fila_qr_bloqueada($caminhao_id) {
+    if (!fila_qr_ativa() || usuario_e_admin() || (int)$caminhao_id < FILA_QR_PRIMEIRO_CAMINHAO) {
+        return null;
+    }
+    $pend = caminhao_com_qr_pendente((int)$caminhao_id);
+    if ($pend === null) {
+        return null;
+    }
+    return "Antes de preencher este caminhão, gere o QR de {$pend['qr']} do caminhão #{$pend['id']} (regra da fila da cancela).";
+}
+
+// Histórico de QR codes emitidos para um caminhão (mais recente primeiro).
+function listar_qr_logs_caminhao($caminhao_id) {
+    $stmt = get_auth_conn()->prepare("SELECT * FROM caminhao_qr_logs WHERE caminhao_id = ? ORDER BY id DESC");
+    $stmt->execute([$caminhao_id]);
+    return $stmt->fetchAll(PDO::FETCH_ASSOC);
+}
+
 // Edita placa/motorista/data de expedição de um caminhão já 'pronto' ou
 // 'completo' - só admin pode chamar (checagem reforçada aqui, além do
 // exigir_admin() em confirmar_caminhao.php), para corrigir erro de
@@ -995,6 +1247,9 @@ function adicionar_bipagens_lote($lote_id, array $ids, $usuario) {
     $pos_assinatura = $lote['status'] === 'finalizado';
     if ($pos_assinatura && !usuario_e_admin()) {
         return "Este lote já foi finalizado e não pode mais ser alterado.";
+    }
+    if ($lote['caminhao_id'] !== null && ($motivo_fila = motivo_fila_qr_bloqueada((int)$lote['caminhao_id'])) !== null) {
+        return $motivo_fila;
     }
 
     $conn = get_auth_conn();

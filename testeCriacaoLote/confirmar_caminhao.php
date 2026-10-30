@@ -35,7 +35,9 @@ $status_cam = $caminhao['status'];
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'finalizar') {
     $resultado = finalizar_caminhao($caminhao_id, usuario_logado());
     if ($resultado === true) {
-        $_SESSION['sucesso'] = "Caminhão finalizado com sucesso. Liberado.";
+        $_SESSION['sucesso'] = "Caminhão finalizado com sucesso. Liberado - gere o QR de fechamento da cancela abaixo.";
+        header('Location: confirmar_caminhao.php?id=' . $caminhao_id);
+        exit;
     } else {
         $_SESSION['aviso'] = $resultado;
     }
@@ -146,17 +148,37 @@ if ($status_cam !== 'aberto') {
                     <div class="alert alert-warning">
                         <i class="fas fa-check-circle"></i> Todas as notas já foram assinadas pelo líder. Confirme abaixo para liberar o caminhão de vez.
                     </div>
-                    <form method="POST" action="">
-                        <input type="hidden" name="id" value="<?php echo $caminhao_id; ?>">
-                        <input type="hidden" name="action" value="finalizar">
-                        <button type="submit" class="btn btn-success btn-lg w-100">
-                            <i class="fas fa-flag-checkered"></i> Finalizar Caminhão
-                        </button>
-                    </form>
+                    <button type="button" class="btn btn-success btn-lg w-100" onclick="document.getElementById('dlg-finalizar').showModal()">
+                        <i class="fas fa-flag-checkered"></i> Finalizar Caminhão
+                    </button>
+
+                    <?php /* Aviso próprio (em vez de confirm() do navegador) antes de finalizar. */ ?>
+                    <dialog id="dlg-finalizar" style="border:none;border-radius:12px;padding:0;max-width:460px;width:92%;box-shadow:0 10px 40px rgba(0,0,0,.35);">
+                        <form method="POST" action="" style="margin:0;">
+                            <input type="hidden" name="id" value="<?php echo $caminhao_id; ?>">
+                            <input type="hidden" name="action" value="finalizar">
+                            <div class="bg-warning px-4 py-3 fw-bold">
+                                <i class="fas fa-triangle-exclamation"></i> Atenção antes de finalizar
+                            </div>
+                            <div class="px-4 py-3">
+                                <p class="mb-2">Ao finalizar este caminhão, o <strong>QR code para ABRIR a cancela ficará indisponível</strong>.</p>
+                                <p class="mb-0">Só o QR para <strong>fechar</strong> a cancela será liberado. Se ainda precisar do QR de abrir, gere-o antes de continuar.</p>
+                            </div>
+                            <div class="px-4 pb-3 d-flex justify-content-end gap-2">
+                                <button type="button" class="btn btn-outline-secondary" onclick="this.closest('dialog').close()">Cancelar</button>
+                                <button type="submit" class="btn btn-success"><i class="fas fa-flag-checkered"></i> Finalizar mesmo assim</button>
+                            </div>
+                        </form>
+                    </dialog>
                     <?php else: ?>
                     <div class="alert alert-success mb-0">
                         <i class="fas fa-flag-checkered"></i> Caminhão finalizado por <strong><?php echo htmlspecialchars($caminhao['finalizado_por']); ?></strong> em <?php echo htmlspecialchars($caminhao['completo_em']); ?>.
                     </div>
+                    <?php if (empty($caminhao['qr_finalizado_em']) || $eh_admin): ?>
+                    <a href="qr_cancela.php?id=<?php echo $caminhao_id; ?>&acao=FECHAR" class="btn btn-dark btn-lg w-100 mt-3">
+                        <i class="fas fa-qrcode"></i> QR para Fechar a Cancela
+                    </a>
+                    <?php endif; ?>
                     <?php endif; ?>
                 </div>
             </div>
