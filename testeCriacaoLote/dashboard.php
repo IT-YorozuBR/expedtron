@@ -175,14 +175,6 @@ if (isset($_GET['exportar'])) {
     exportar_xlsx_multiplas_planilhas(['Lotes Finalizados' => $linhas_exp], $filename_exp);
 }
 
-if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'fila_qr' && usuario_e_admin()) {
-    $ativar = ($_POST['ativar'] ?? '') === '1';
-    definir_fila_qr($ativar, usuario_logado());
-    $_SESSION['sucesso'] = "Regra da fila da cancela " . ($ativar ? 'ligada' : 'desligada') . ".";
-    header('Location: dashboard.php');
-    exit;
-}
-
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'excluir_lote') {
     $resultado = excluir_lote((int)($_POST['id'] ?? 0), usuario_logado(), usuario_e_admin());
     if ($resultado === true) {
@@ -473,14 +465,39 @@ $caminhoes_ja_exibidos = [];
         .lote-table tbody tr td:first-child {
             border-left: 4px solid #6c757d;
         }
-        .lote-table tbody tr.status-aguardando_assinatura td:first-child {
-            border-left-color: #3498db;
+        /* (O degradê das notas é relativo à 1ª célula, que é estreita; o do cabeçalho
+           cobre a linha toda, por isso a porcentagem menor.)
+        Cor da linha à esquerda = situação do carregamento: cinza esperando,
+           azul em andamento (gradiente, mais abaixo), verde finalizado. Linhas de
+           lote sem caminhão: verde só se o lote está finalizado. */
+        .lote-table tbody tr.barra-esperando td:first-child {
+            border-left: 7px solid #adb5bd;
         }
-        .lote-table tbody tr.status-assinado td:first-child {
-            border-left-color: #27ae60;
+        .lote-table tbody tr.barra-finalizado td:first-child {
+            border-left: 7px solid #198754;
+            background-image: linear-gradient(90deg, rgba(25, 135, 84, .09), rgba(25, 135, 84, 0) 65%);
         }
-        .lote-table tbody tr.status-finalizado td:first-child {
-            border-left-color: #1b2028;
+        .lote-table tbody tr.caminhao-header td:first-child {
+            border-left-width: 10px;
+        }
+        /* Cabeçalho do carregamento finalizado: verde claro liso, sem degradê. */
+        .lote-table tbody tr.caminhao-header.barra-finalizado td {
+            background-color: #d4edda;
+        }
+        .lote-table tbody tr.caminhao-header.barra-finalizado td:first-child {
+            border-left: 10px solid #198754;
+            background-image: none;
+        }
+        .lote-table tbody tr.separador-grupo td {
+            background-color: #2c3e50;
+            color: #fff;
+            font-size: .75rem;
+            font-weight: 700;
+            letter-spacing: .08em;
+            text-transform: uppercase;
+            padding: .35rem .75rem;
+            border: none;
+            border-left: none;
         }
         .caminhao-header td {
             background-color: #eef2f5;
@@ -492,13 +509,21 @@ $caminhoes_ja_exibidos = [];
         .caminhao-header.caminhao-preenchido td {
             background-color: #d9effa;
         }
-        /* Carregamento em andamento (caminhão ainda não finalizado): barra azul à
-           esquerda do cabeçalho e das notas dele. */
-        .cam-andamento td:first-child {
-            box-shadow: inset 8px 0 0 #0d6efd;
+        /* Carregamento em andamento (o que está sendo bipado, ainda não finalizado): barra
+           azul em gradiente à esquerda e um brilho que esmaece pela linha. */
+        .lote-table tbody tr.cam-andamento td:first-child {
+            border-left: 7px solid #0d6efd;
+            border-image: linear-gradient(to bottom, #a5d0ff, #5b9dff 55%, #2a63c7) 1;
+            background-image: linear-gradient(90deg, rgba(13, 110, 253, .09), rgba(13, 110, 253, 0) 65%);
         }
-        .caminhao-header.cam-andamento td:first-child {
-            box-shadow: inset 12px 0 0 #0d6efd;
+        /* Cabeçalho do carregamento em andamento: azul claro liso, sem degradê. */
+        .lote-table tbody tr.caminhao-header.cam-andamento td {
+            background-color: #d6ebfa;
+        }
+        .lote-table tbody tr.caminhao-header.cam-andamento td:first-child {
+            border-left: 10px solid #0d6efd;
+            border-image: none;
+            background-image: none;
         }
         /* Botão de abrir a cancela em destaque. */
         .btn-abrir-destaque {
@@ -530,15 +555,6 @@ $caminhoes_ja_exibidos = [];
                 <div style="color:#bdc3c7;">Logado como: <?php echo htmlspecialchars(usuario_logado()); ?></div>
             </div>
             <div>
-                <?php if (usuario_e_admin()): ?>
-                <form method="POST" class="d-inline me-2" title="Quando ligada, não deixa preencher um caminhão enquanto outro tem QR para gerar (a partir do caminhão #<?php echo FILA_QR_PRIMEIRO_CAMINHAO; ?>)">
-                    <input type="hidden" name="action" value="fila_qr">
-                    <input type="hidden" name="ativar" value="<?php echo fila_qr_ativa() ? '0' : '1'; ?>">
-                    <button type="submit" class="btn btn-<?php echo fila_qr_ativa() ? 'warning' : 'outline-light'; ?>">
-                        <i class="fas fa-lock"></i> Fila da cancela: <?php echo fila_qr_ativa() ? 'LIGADA' : 'desligada'; ?>
-                    </button>
-                </form>
-                <?php endif; ?>
                 <a href="lotes.php" class="btn btn-outline-light me-2"><i class="fas fa-boxes"></i> Criar Lote</a>
                 <a href="leituras.php" class="btn btn-outline-light me-2"><i class="fas fa-list-check"></i> Leituras</a>
                 <a href="partnumbers_duplos.php" class="btn btn-outline-light me-2"><i class="fas fa-copy"></i> Etiqueta Dupla</a>
@@ -690,6 +706,38 @@ $caminhoes_ja_exibidos = [];
                         $progresso_lote = $lote['origem'] === 'edi' ? progresso_itens_esperados_lote($lote['id']) : [];
                         $lote_esperado_incompleto = !empty($progresso_lote) && !lote_esperado_completo($lote['id']);
                     ?>
+                    <?php
+                        // Carregamento "em andamento" = o que está sendo bipado agora: ainda não
+                        // finalizado e já com bipagens vinculadas às notas (um carregamento por vez).
+                        $classe_barra = $lote['status'] === 'finalizado' ? ' barra-finalizado' : '';
+                        if ($lote['caminhao_id'] !== null) {
+                            if (!isset($bipagens_por_caminhao)) {
+                                $bipagens_por_caminhao = $conn->query("SELECT l.caminhao_id, COUNT(v.id) FROM lotes l JOIN validacoes v ON v.lote_nome = l.nome WHERE l.caminhao_id IS NOT NULL GROUP BY l.caminhao_id")->fetchAll(PDO::FETCH_KEY_PAIR);
+                            }
+                            if ($caminhoes_info[$lote['caminhao_id']]['caminhao']['status'] === 'completo') {
+                                $classe_barra = ' barra-finalizado';
+                            } elseif ((int)($bipagens_por_caminhao[$lote['caminhao_id']] ?? 0) > 0) {
+                                $classe_barra = ' cam-andamento';
+                            } else {
+                                $classe_barra = ' barra-esperando';
+                            }
+                        }
+                        // Separador entre o grupo dos finalizados e o dos que ainda não terminaram.
+                        $grupo_linha = $classe_barra === ' barra-finalizado' ? 'finalizados' : 'andamento';
+                        $mostrar_separador = isset($grupo_linha_anterior) && $grupo_linha_anterior !== $grupo_linha;
+                        $grupo_linha_anterior = $grupo_linha;
+                    ?>
+                    <?php if ($mostrar_separador): ?>
+                    <tr class="separador-grupo">
+                        <td colspan="11">
+                            <?php if ($grupo_linha === 'finalizados'): ?>
+                            <i class="fas fa-flag-checkered"></i> Finalizados
+                            <?php else: ?>
+                            <i class="fas fa-truck-ramp-box"></i> Em andamento / aguardando
+                            <?php endif; ?>
+                        </td>
+                    </tr>
+                    <?php endif; ?>
                     <?php if ($lote['caminhao_id'] !== null && !isset($caminhoes_ja_exibidos[$lote['caminhao_id']])): ?>
                     <?php
                         $caminhoes_ja_exibidos[$lote['caminhao_id']] = true;
@@ -701,7 +749,7 @@ $caminhoes_ja_exibidos = [];
                         $stmt_qr_gerado->execute([(int)$lote['caminhao_id']]);
                         $qr_gerado_cam = $stmt_qr_gerado->fetchAll(PDO::FETCH_KEY_PAIR);
                     ?>
-                    <tr class="caminhao-header<?php echo $eh_completo_cam ? ' caminhao-completo' : ' cam-andamento'; ?><?php echo (!$eh_completo_cam && $info_caminhao['caminhao']['status'] === 'aberto' && empty($info_caminhao['caminhao']['placa']) && $info_caminhao['todas_completas']) ? ' caminhao-preenchido' : ''; ?>">
+                    <tr class="caminhao-header<?php echo $eh_completo_cam ? ' caminhao-completo' : ''; ?><?php echo $classe_barra; ?><?php echo (!$eh_completo_cam && $info_caminhao['caminhao']['status'] === 'aberto' && empty($info_caminhao['caminhao']['placa']) && $info_caminhao['todas_completas']) ? ' caminhao-preenchido' : ''; ?>">
                         <td colspan="11">
                             <?php if (usuario_e_admin()): ?>
                             <?php /* Botões de admin ficam à parte (à direita), sempre liberados em qualquer estado;
@@ -793,7 +841,7 @@ $caminhoes_ja_exibidos = [];
                         </td>
                     </tr>
                     <?php endif; ?>
-                    <tr class="linha-lote status-<?php echo htmlspecialchars($lote['status']); ?><?php echo $lote['caminhao_id'] !== null ? ' lote-subrow' : ''; ?><?php echo ($lote['caminhao_id'] !== null && ($caminhoes_info[$lote['caminhao_id']]['caminhao']['status'] ?? '') !== 'completo') ? ' cam-andamento' : ''; ?>">
+                    <tr class="linha-lote status-<?php echo htmlspecialchars($lote['status']); ?><?php echo $lote['caminhao_id'] !== null ? ' lote-subrow' : ''; ?><?php echo $classe_barra; ?>">
                         <td>
                             <span class="lote-nome"><i class="fas fa-box"></i> <?php echo htmlspecialchars(titulo_lote($lote)); ?></span>
                             <?php if (titulo_lote($lote) !== $lote['nome']): ?>

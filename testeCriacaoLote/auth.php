@@ -285,6 +285,31 @@ function get_auth_conn() {
         data_hora TEXT NOT NULL
     )");
 
+    // Dados extraídos do XML da NF-e quando o lote nasce de um upload_xml.php
+    // (1 linha por lote). Só informativo: aparece na linha do tempo e no título
+    // do carregamento (janela/dia). Lotes antigos podem não ter linha aqui.
+    $conn->exec("CREATE TABLE IF NOT EXISTS lote_dados_nfe (
+        lote_id INTEGER PRIMARY KEY,
+        chave_acesso TEXT,
+        serie TEXT,
+        natureza_operacao TEXT,
+        emitida_em TEXT,
+        saida_em TEXT,
+        emitente TEXT,
+        cnpj_emitente TEXT,
+        destinatario TEXT,
+        cnpj_destinatario TEXT,
+        cidade_destinatario TEXT,
+        transportadora TEXT,
+        peso_bruto TEXT,
+        peso_liquido TEXT,
+        valor_nf TEXT,
+        fatura TEXT,
+        janela_numero TEXT,
+        janela_data TEXT,
+        informacoes_complementares TEXT
+    )");
+
     // Logs do sistema (antes gravados em arquivo texto - migrado para o banco
     // para permitir paginação/busca sem precisar carregar tudo na memória).
     $conn->exec("CREATE TABLE IF NOT EXISTS logs (
@@ -627,6 +652,10 @@ function criar_lote(array $ids, $usuario) {
         $stmt = $conn->prepare("UPDATE validacoes SET lote_nome = ? WHERE id IN ($placeholders) AND lote_nome IS NULL AND resultado = 'LIBERADO' AND elegivel_lote = 1");
         $stmt->execute(array_merge([$nome], $ids));
 
+        if (!empty($dados_nfe)) {
+            salvar_dados_nfe_lote($lote_id, $dados_nfe, $conn);
+        }
+
         registrar_movimentacao_lote($lote_id, 'criado', $usuario, $conn);
 
         $conn->commit();
@@ -715,7 +744,32 @@ function titulo_caminhao($caminhao_id) {
         $nota = trim((string)($lote['numero_nota'] ?? ''));
         return $nota !== '' ? $nota : titulo_lote($lote);
     }, $lotes);
-    return count($lotes) . ' nota(s): ' . implode(', ', $rotulos);
+    $titulo = count($lotes) . ' nota(s): ' . implode(', ', $rotulos);
+
+    // Janela e dia vindos do XML (ex.: "3 janela 27/08") vão na frente do título.
+    $janelas = [];
+    foreach ($lotes as $lote) {
+        $j = janela_do_lote($lote);
+        if ($j !== '') {
+            $janelas[$j] = true;
+        }
+    }
+    return empty($janelas) ? $titulo : implode(' / ', array_keys($janelas)) . ' · ' . $titulo;
+}
+
+// "{n} janela {dd/mm}" de um lote: do que foi gravado a partir do XML
+// (lote_dados_nfe) ou, em lotes mais antigos, do prefixo do título do lote.
+function janela_do_lote($lote) {
+    $stmt = get_auth_conn()->prepare("SELECT janela_numero, janela_data FROM lote_dados_nfe WHERE lote_id = ?");
+    $stmt->execute([$lote['id']]);
+    $d = $stmt->fetch(PDO::FETCH_ASSOC);
+    if ($d && trim((string)$d['janela_data']) !== '') {
+        return trim($d['janela_numero'] . ' janela ' . $d['janela_data']);
+    }
+    if (preg_match('/^(\d+\s+janela\s+\d{1,2}\/\d{1,2}(?:\/\d{2,4})?)/i', (string)($lote['titulo'] ?? ''), $m)) {
+        return $m[1];
+    }
+    return '';
 }
 
 // Rótulo (texto + classe de badge) exibido para o status de um caminhão.
@@ -931,31 +985,28 @@ function fechar_qr_suspenso($caminhao_id) {
 }
 
 // ===== FILA DA CANCELA =====
-// Regra opcional (switch de admin, 'fila_qr_ativa', desligada por padrão):
-// enquanto algum caminhão completo ainda não teve o QR de FECHAR gerado, não
-// dá para vincular bipagens a outro caminhão. Só valem caminhões a partir de
-// FILA_QR_PRIMEIRO_CAMINHAO (os anteriores nunca geraram QR).
+// Um carregamento por vez: enquanto um caminhão segura a fila, não dá para
+// vincular bipagens a outro (nem pelo preenchimento automático). Um caminhão
+// segura a fila desde a primeira bipagem vinculada às notas dele - mesmo sem o
+// QR de ABRIR gerado - até o QR de FECHAR ser gerado (ou o ciclo ser
+// encerrado, qr_finalizado_em). Só valem caminhões a partir de
+// FILA_QR_PRIMEIRO_CAMINHAO (os anteriores nunca geraram QR). Admin não é barrado.
 const FILA_QR_PRIMEIRO_CAMINHAO = 21;
 
+// A regra é fixa (antes era um switch de admin, 'fila_qr_ativa').
 function fila_qr_ativa() {
-    return config_get('fila_qr_ativa', '0') === '1';
-}
-
-function definir_fila_qr($ativa, $usuario) {
-    config_set('fila_qr_ativa', $ativa ? '1' : '0', $usuario);
-    log_message('info', "Admin '$usuario' " . ($ativa ? 'LIGOU' : 'DESLIGOU') . " a regra da fila da cancela (bloquear preenchimento com QR pendente).");
+    return true;
 }
 
 // Primeiro caminhão (que não seja $excluir_id) que ainda segura a fila, ou
-// null. Um caminhão segura a fila desde que fica com todas as notas completas
-// até o QR de FECHAR ser gerado (abrir só o ABRIR não libera). Não segura
-// mais se o ciclo foi encerrado (qr_finalizado_em). Devolve
-// ['id'=>..., 'qr'=>'ABRIR'|'FECHAR'] com o próximo QR que falta gerar.
+// null. Devolve ['id'=>..., 'qr'=>'EM_ANDAMENTO'|'ABRIR'|'FECHAR']: o que falta
+// para liberar - terminar o carregamento, gerar o ABRIR ou gerar o FECHAR.
 function caminhao_com_qr_pendente($excluir_id = 0) {
     $conn = get_auth_conn();
     $stmt = $conn->prepare("SELECT * FROM caminhoes WHERE id >= ? AND id != ? ORDER BY id ASC");
     $stmt->execute([FILA_QR_PRIMEIRO_CAMINHAO, (int)$excluir_id]);
     $stmt_fechar = $conn->prepare("SELECT COUNT(*) FROM caminhao_qr_logs WHERE caminhao_id = ? AND acao = 'FECHAR'");
+    $stmt_bip = $conn->prepare("SELECT COUNT(*) FROM validacoes v JOIN lotes l ON l.nome = v.lote_nome WHERE l.caminhao_id = ?");
     foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $cam) {
         if (!empty($cam['qr_finalizado_em'])) {
             continue;
@@ -967,6 +1018,10 @@ function caminhao_com_qr_pendente($excluir_id = 0) {
         if ($cam['status'] === 'completo' || caminhao_todas_notas_completas((int)$cam['id'])) {
             return ['id' => (int)$cam['id'], 'qr' => empty($cam['qr_ciclo_id']) ? 'ABRIR' : 'FECHAR'];
         }
+        $stmt_bip->execute([$cam['id']]);
+        if ((int)$stmt_bip->fetchColumn() > 0) {
+            return ['id' => (int)$cam['id'], 'qr' => 'EM_ANDAMENTO'];
+        }
     }
     return null;
 }
@@ -974,12 +1029,15 @@ function caminhao_com_qr_pendente($excluir_id = 0) {
 // Motivo (string) pelo qual NÃO se pode vincular bipagens ao caminhão
 // $caminhao_id agora, ou null se pode. Admin nunca é barrado.
 function motivo_fila_qr_bloqueada($caminhao_id) {
-    if (!fila_qr_ativa() || usuario_e_admin() || (int)$caminhao_id < FILA_QR_PRIMEIRO_CAMINHAO) {
+    if (usuario_e_admin() || (int)$caminhao_id < FILA_QR_PRIMEIRO_CAMINHAO) {
         return null;
     }
     $pend = caminhao_com_qr_pendente((int)$caminhao_id);
     if ($pend === null) {
         return null;
+    }
+    if ($pend['qr'] === 'EM_ANDAMENTO') {
+        return "O caminhão #{$pend['id']} já está sendo preenchido. Termine esse carregamento (finalize e gere o QR de fechar) antes de começar outro (regra da fila da cancela).";
     }
     return "Antes de preencher este caminhão, gere o QR de {$pend['qr']} do caminhão #{$pend['id']} (regra da fila da cancela).";
 }
@@ -1054,7 +1112,22 @@ function titulo_lote($lote) {
     return $titulo !== '' ? $titulo : (string)($lote['nome'] ?? '');
 }
 
-function criar_lote_a_partir_de_itens_esperados(array $itens, $usuario, $titulo = null, $caminhao_id = null) {
+// Grava (ou substitui) os dados da NF-e de um lote em lote_dados_nfe. Só as
+// chaves conhecidas são usadas; o resto é ignorado.
+function salvar_dados_nfe_lote($lote_id, array $dados, $conn = null) {
+    $conn = $conn ?: get_auth_conn();
+    $campos = ['chave_acesso', 'serie', 'natureza_operacao', 'emitida_em', 'saida_em', 'emitente', 'cnpj_emitente',
+        'destinatario', 'cnpj_destinatario', 'cidade_destinatario', 'transportadora', 'peso_bruto', 'peso_liquido',
+        'valor_nf', 'fatura', 'janela_numero', 'janela_data', 'informacoes_complementares'];
+    $valores = [(int)$lote_id];
+    foreach ($campos as $campo) {
+        $valores[] = isset($dados[$campo]) ? (string)$dados[$campo] : null;
+    }
+    $conn->prepare("INSERT OR REPLACE INTO lote_dados_nfe (lote_id, " . implode(', ', $campos) . ") VALUES (?" . str_repeat(', ?', count($campos)) . ")")
+        ->execute($valores);
+}
+
+function criar_lote_a_partir_de_itens_esperados(array $itens, $usuario, $titulo = null, $caminhao_id = null, array $dados_nfe = []) {
     $itens_validos = [];
     foreach ($itens as $item) {
         $part_number = trim((string)($item['part_number'] ?? ''));

@@ -23,6 +23,12 @@ function lt_data($s) {
     return $t ? $t->format('d/m/Y H:i:s') : $s;
 }
 
+// '2026-08-26T10:51:02-03:00' -> '26/08/2026 10:51:02'.
+function lt_data_nfe($s) {
+    $t = $s !== '' ? date_create($s) : false;
+    return $t ? $t->format('d/m/Y H:i:s') : ($s !== '' ? $s : '-');
+}
+
 function lt_status_lote($status) {
     switch ($status) {
         case 'criado': return ['Criado', 'bg-secondary'];
@@ -122,9 +128,11 @@ if ($caminhao !== null) {
 
     $stmt_mov = $conn->prepare("SELECT * FROM lote_movimentacoes WHERE lote_id = ?");
     $stmt_bip = $conn->prepare("SELECT * FROM validacoes WHERE lote_nome = ? ORDER BY id ASC");
+    $stmt_nfe = $conn->prepare("SELECT * FROM lote_dados_nfe WHERE lote_id = ?");
     foreach (listar_lotes_do_caminhao($caminhao_id) as $lote) {
         $rotulo_nota = 'Nota ' . titulo_lote($lote);
-        $notas[] = ['lote' => $lote, 'pns' => lt_pns_do_lote($lote), 'bipagens' => []];
+        $stmt_nfe->execute([$lote['id']]);
+        $notas[] = ['lote' => $lote, 'pns' => lt_pns_do_lote($lote), 'bipagens' => [], 'nfe' => $stmt_nfe->fetch(PDO::FETCH_ASSOC) ?: null];
         $idx_nota = count($notas) - 1;
 
         $stmt_mov->execute([$lote['id']]);
@@ -279,6 +287,28 @@ if ($caminhao !== null) {
                             <dt class="col-5">Motorista assinou</dt><dd class="col-7"><?php echo lt_h(lt_data($l['assinado_em'] ?? '')); ?><?php echo !empty($l['assinatura_nome']) ? ' (' . lt_h($l['assinatura_nome']) . ')' : ''; ?></dd>
                             <dt class="col-5">Líder finalizou</dt><dd class="col-7"><?php echo lt_h(lt_data($l['finalizado_em'] ?? '')); ?><?php echo !empty($l['finalizado_por']) ? ' (' . lt_h($l['finalizado_por']) . ')' : ''; ?></dd>
                         </dl>
+                        <?php if ($n['nfe']): $nf = $n['nfe']; ?>
+                        <div class="fw-bold mb-1">Dados da NF-e (XML)</div>
+                        <dl class="row mb-2">
+                            <dt class="col-5">Janela / dia</dt><dd class="col-7"><?php echo lt_h(trim($nf['janela_numero'] . ' janela ' . $nf['janela_data'], ' ') ?: '-'); ?></dd>
+                            <dt class="col-5">Natureza da operação</dt><dd class="col-7"><?php echo lt_h($nf['natureza_operacao'] ?: '-'); ?></dd>
+                            <dt class="col-5">Série</dt><dd class="col-7"><?php echo lt_h($nf['serie'] ?: '-'); ?></dd>
+                            <dt class="col-5">Emitida em</dt><dd class="col-7"><?php echo lt_h(lt_data_nfe((string)$nf['emitida_em'])); ?></dd>
+                            <dt class="col-5">Saída em</dt><dd class="col-7"><?php echo lt_h(lt_data_nfe((string)$nf['saida_em'])); ?></dd>
+                            <dt class="col-5">Emitente</dt><dd class="col-7"><?php echo lt_h($nf['emitente'] ?: '-'); ?><br><span class="text-muted"><?php echo lt_h($nf['cnpj_emitente']); ?></span></dd>
+                            <dt class="col-5">Destinatário</dt><dd class="col-7"><?php echo lt_h($nf['destinatario'] ?: '-'); ?><br><span class="text-muted"><?php echo lt_h($nf['cnpj_destinatario']); ?> · <?php echo lt_h($nf['cidade_destinatario']); ?></span></dd>
+                            <dt class="col-5">Transportadora</dt><dd class="col-7"><?php echo lt_h($nf['transportadora'] ?: '-'); ?></dd>
+                            <dt class="col-5">Peso bruto / líquido</dt><dd class="col-7"><?php echo lt_h(($nf['peso_bruto'] ?: '-') . ' / ' . ($nf['peso_liquido'] ?: '-')); ?> kg</dd>
+                            <dt class="col-5">Valor da NF</dt><dd class="col-7"><?php echo $nf['valor_nf'] !== '' && $nf['valor_nf'] !== null ? 'R$ ' . lt_h(number_format((float)$nf['valor_nf'], 2, ',', '.')) : '-'; ?></dd>
+                            <dt class="col-5">Fatura</dt><dd class="col-7"><?php echo lt_h($nf['fatura'] ?: '-'); ?></dd>
+                            <dt class="col-5">Chave de acesso</dt><dd class="col-7 text-break"><?php echo lt_h($nf['chave_acesso'] ?: '-'); ?></dd>
+                        </dl>
+                        <details class="mb-2"><summary class="text-primary" style="cursor:pointer;">Informações complementares</summary>
+                            <div class="text-muted mt-1"><?php echo lt_h($nf['informacoes_complementares']); ?></div>
+                        </details>
+                        <?php else: ?>
+                        <div class="text-muted mb-2">Sem dados de NF-e (nota criada sem XML).</div>
+                        <?php endif; ?>
                         <div class="fw-bold mb-1">Part numbers (bipado/esperado)</div>
                         <div class="mb-2"><?php echo lt_badges_pns($n['pns']); ?></div>
                         <div class="fw-bold mb-1">Bipagens</div>

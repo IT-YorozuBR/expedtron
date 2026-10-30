@@ -63,6 +63,38 @@ function nfe_parsear_conteudo($conteudo) {
         $janela = $m_janela[1] . ' janela ' . $m_janela[2];
     }
 
+    // Demais dados da nota (emitente, destinatário, transporte, valores...),
+    // guardados em lote_dados_nfe para consulta (linha do tempo do carregamento).
+    $xp = function ($caminho) use ($sx) {
+        $nos = $sx->xpath($caminho);
+        return !empty($nos) ? trim(preg_replace('/\s+/', ' ', (string)$nos[0])) : '';
+    };
+    $chave_acesso = '';
+    $inf_nfe = $sx->xpath('//n:infNFe');
+    if (!empty($inf_nfe)) {
+        $chave_acesso = preg_replace('/^NFe/', '', (string)$inf_nfe[0]['Id']);
+    }
+    $dados_nfe = [
+        'chave_acesso' => $chave_acesso,
+        'serie' => $xp('//n:ide/n:serie'),
+        'natureza_operacao' => $xp('//n:ide/n:natOp'),
+        'emitida_em' => $xp('//n:ide/n:dhEmi'),
+        'saida_em' => $xp('//n:ide/n:dhSaiEnt'),
+        'emitente' => $xp('//n:emit/n:xNome'),
+        'cnpj_emitente' => $xp('//n:emit/n:CNPJ'),
+        'destinatario' => $xp('//n:dest/n:xNome'),
+        'cnpj_destinatario' => $xp('//n:dest/n:CNPJ'),
+        'cidade_destinatario' => trim($xp('//n:dest/n:enderDest/n:xMun') . ' / ' . $xp('//n:dest/n:enderDest/n:UF'), ' /'),
+        'transportadora' => $xp('//n:transp/n:transporta/n:xNome'),
+        'peso_bruto' => $xp('//n:transp/n:vol/n:pesoB'),
+        'peso_liquido' => $xp('//n:transp/n:vol/n:pesoL'),
+        'valor_nf' => $xp('//n:total/n:ICMSTot/n:vNF'),
+        'fatura' => $xp('//n:cobr/n:fat/n:nFat'),
+        'janela_numero' => isset($m_janela[1]) ? $m_janela[1] : '',
+        'janela_data' => isset($m_janela[2]) ? $m_janela[2] : '',
+        'informacoes_complementares' => preg_replace('/\s+/', ' ', $infCpl),
+    ];
+
     $dets = $sx->xpath('//n:det');
     if (empty($dets)) {
         return "Nenhum item (tag det) encontrado no XML.";
@@ -104,6 +136,7 @@ function nfe_parsear_conteudo($conteudo) {
             'ran_no' => $nItem !== '' ? "item $nItem" : '',
             'delivery_note_no' => $nNF,
             'janela' => $janela,
+            'dados_nfe' => $dados_nfe,
         ];
     }
 
@@ -274,7 +307,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && in_array($acao_post, ['preview', 'a
             $prefixo_titulo = $janela_grupo !== '' ? $janela_grupo : ('NF-e ' . $chave_grupo);
             $titulo_lote_novo = $prefixo_titulo . ' · ' . implode(', ', $pns_distintos_grupo);
 
-            $resultado = criar_lote_a_partir_de_itens_esperados($itens_do_grupo, usuario_logado(), $titulo_lote_novo, $caminhao_id);
+            $resultado = criar_lote_a_partir_de_itens_esperados($itens_do_grupo, usuario_logado(), $titulo_lote_novo, $caminhao_id, $itens_do_grupo[0]['dados_nfe'] ?? []);
 
             if (is_array($resultado)) {
                 $lotes_criados[] = $resultado['nome'];
