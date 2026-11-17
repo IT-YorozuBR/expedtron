@@ -721,7 +721,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         // antes, o código vai para etiqueta_producao_duplicada (o
                         // índice único de etiqueta_producao recusaria o INSERT).
                         $etiqueta_ja_liberada = false;
-                        if (permitir_duplicadas_ativo() && $codigo_etiqueta_para_registro !== null && $codigo_etiqueta_para_registro !== '') {
+                        if (permitir_duplicadas_ativo() && !$eh_dupla_esperado && $codigo_etiqueta_para_registro !== null && $codigo_etiqueta_para_registro !== '') {
                             $stmt_ja = $conn->prepare("SELECT 1 FROM validacoes WHERE etiqueta_producao = ? AND resultado = 'LIBERADO' LIMIT 1");
                             $stmt_ja->execute([$codigo_etiqueta_para_registro]);
                             $etiqueta_ja_liberada = $stmt_ja->fetchColumn() !== false;
@@ -737,8 +737,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                             $hr,
                             $usuario,
                             $codigo_expedicao,
-                            // Etiqueta dupla mantém o código em etiqueta_producao (fora do índice único).
-                            ($etiqueta_ja_liberada && !$eh_dupla_esperado) ? null : $codigo_etiqueta_para_registro,
+                            $etiqueta_ja_liberada ? null : $codigo_etiqueta_para_registro,
                             $eh_dupla_esperado ? 1 : 0,
                             $etiqueta_ja_liberada ? 1 : 0,
                             $etiqueta_ja_liberada ? $codigo_etiqueta_para_registro : null
