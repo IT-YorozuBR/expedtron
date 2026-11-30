@@ -6,3 +6,8 @@
 *.db-shm
 /data/
 /backups/
+
+# Infra interna (IP/usuario do Proxmox): so na maquina, nao no GitHub publico
+/COMANDOS_*.txt
+/puxar_banco_proxmox.ps1
+/sync_db_proxmox.sh
