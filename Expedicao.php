@@ -195,12 +195,6 @@ function extrair_part_number_etiqueta_terceiros($etiqueta) {
 }
 
 // ===== FUNÇÕES AUXILIARES =====
-// True se o Part Number extraído da etiqueta de produção é do tipo Colômbia
-// (código Renault ou Yorozu presente no mapa de equivalência).
-function part_number_eh_colombia($part_number) {
-    $pn = strtoupper(preg_replace('/[^A-Z0-9]/', '', (string)$part_number));
-    return $pn !== '' && array_key_exists($pn, carregar_mapa_equivalencia());
-}
 function extrair_part_number_etiqueta_producao($etiqueta) {
     $pn_terceiros = extrair_part_number_etiqueta_terceiros($etiqueta);
     if ($pn_terceiros !== false) {
@@ -308,6 +302,28 @@ function validar_part_number_etiqueta_expedicao($codigo_expedicao, $part_number_
     ];
 }
 
+// Trata a corrida de duas leituras simultâneas da MESMA etiqueta de produção
+// batendo no índice único de etiqueta_producao (ver criação do índice mais
+// acima) - usada tanto no caminho normal de bipagem quanto no caminho com
+// lote selecionado (ver 'validar_etiqueta_expedicao' abaixo), já que os dois
+// podem cair nessa mesma corrida. Limpa a sessão e registra a tentativa
+// bloqueada como 'DUPLICADO', igual ao comportamento já existente antes de
+// existir a bipagem guiada por lote.
+function tratar_corrida_etiqueta_duplicada($conn, $part_number_esperado, $codigo_expedicao, $eh_dupla_esperado, $usuario, $dt, $hr, $tag_log) {
+    $codigo_duplicado = $_SESSION['etiqueta_producao']['codigo_completo'] ?? '';
+    unset($_SESSION['modal_sucesso'], $_SESSION['etiqueta_producao'], $_SESSION['etiqueta_expedicao']);
+    $_SESSION['resultado_validacao'] = null;
+    $_SESSION['aviso'] = "Esta etiqueta de produção já foi bipada e liberada por outra pessoa nesse instante. Não é permitido ler a mesma etiqueta duas vezes.";
+    log_message("warning", "{$tag_log}Duplicidade detectada no momento da gravação (corrida entre duas leituras simultâneas) - Código: $codigo_duplicado, PartNumber: $part_number_esperado, Usuário: $usuario");
+
+    try {
+        $conn->prepare("INSERT INTO validacoes (part_number1, part_number2, resultado, data, hora, usuario, codigo_expedicao, etiqueta_producao, eh_etiqueta_dupla) VALUES (?, ?, 'DUPLICADO', ?, ?, ?, ?, ?, ?)")
+            ->execute([$part_number_esperado, '-', $dt, $hr, $usuario, $codigo_expedicao, $codigo_duplicado, $eh_dupla_esperado ? 1 : 0]);
+    } catch (PDOException $e2) {
+        log_message("error", "Erro ao registrar tentativa de duplicidade (corrida): " . $e2->getMessage());
+    }
+}
+
 function mostrar_modal_erro($mensagem) {
     $_SESSION['modal_erro'] = [
         'titulo' => 'ERRO - PART NUMBER INCORRETO',
@@ -371,7 +387,7 @@ function gerar_relatorio_exportacao($conn) {
 
     $linhas_lotes = [
         ['Nome do Lote', 'Status', 'Criado em', 'Usuário Responsável', 'Qtd. Bipagens', 'Liberados', 'Rejeitados',
-         'Placa', 'Motorista', 'Data de Expedição', 'Horário da Expedição', 'Nº da Nota', 'Volume', 'Assinado', 'Assinado em']
+         'Placa', 'Motorista', 'Data de Expedição', 'Horário da Expedição', 'Nº da Nota', 'Volume', 'Assinado', 'Assinado em', 'Finalizado', 'Finalizado em']
     ];
     foreach ($lotes as $l) {
         $linhas_lotes[] = [
@@ -388,8 +404,12 @@ function gerar_relatorio_exportacao($conn) {
             !empty($l['assinado_em']) ? substr((string)$l['assinado_em'], 11, 8) : '-',
             ($l['numero_nota'] ?? '') !== '' ? (string)$l['numero_nota'] : '-',
             $l['volume'] !== null ? (string)$l['volume'] : '-',
-            $l['status'] === 'assinado' ? 'Sim' : 'Não',
+            // 'finalizado' já passou por 'assinado' antes (assinatura do
+            // motorista) - também conta como "Sim" aqui.
+            in_array($l['status'], ['assinado', 'finalizado'], true) ? 'Sim' : 'Não',
             $l['assinado_em'] !== null ? (string)$l['assinado_em'] : '-',
+            $l['status'] === 'finalizado' ? 'Sim' : 'Não',
+            $l['finalizado_em'] !== null ? (string)$l['finalizado_em'] : '-',
         ];
     }
 
@@ -429,8 +449,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     
     switch($action) {
         case 'ler_etiqueta_producao':
-            // Nova leitura descarta qualquer confirmação de duplicidade pendente.
-            unset($_SESSION['duplicidade_pendente']);
             $etiqueta = strtoupper(str_replace(' ', '', $_POST['etiqueta_producao'] ?? ''));
             
             if (strlen($etiqueta) < 13 && eh_codigo_equivalencia_exato($etiqueta) === false) {
@@ -522,20 +540,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 // Modo "permitir duplicadas" (admin): deixa bipar de novo, sem aviso.
                 if ($ja_bloqueado && permitir_duplicadas_ativo()) {
                     $ja_bloqueado = false;
-                }
-
-                // Etiqueta COLÔMBIA duplicada (com o modo acima desligado): não bloqueia
-                // direto - guarda a leitura pendente e a tela pergunta ao operador
-                // (Cancelar / Aceitar). Ver 'confirmar_duplicidade' e 'cancelar_duplicidade'.
-                // Etiquetas não-Colômbia seguem bloqueadas, sem opção de aceitar.
-                if ($ja_bloqueado && part_number_eh_colombia($part_number)) {
-                    $_SESSION['duplicidade_pendente'] = [
-                        'codigo_completo' => $etiqueta,
-                        'part_number' => $part_number,
-                        'eh_dupla' => $eh_dupla,
-                    ];
-                    log_message("warning", "[COLÔMBIA] Duplicidade detectada - aguardando confirmação do operador - Código: $etiqueta, PartNumber: $part_number, Usuário: " . ($_SESSION['usuario'] ?? 'SISTEMA'));
-                    break;
                 }
 
                 if ($ja_bloqueado) {
@@ -669,7 +673,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             }
 
             $part_number_esperado = $_SESSION['etiqueta_producao']['part_number'];
-            
+
             // Validar se o part number está contido no código de expedição
             $resultado_validacao = validar_part_number_etiqueta_expedicao($codigo_expedicao, $part_number_esperado);
             
@@ -700,8 +704,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     'detalhes' => $resultado_validacao
                 ];
 
-                mostrar_modal_sucesso($mensagem_sucesso);
-
                 // Registrar no banco de dados
                 $dt = date('Y-m-d');
                 $hr = date('H:i:s');
@@ -722,16 +724,19 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     ? null
                     : ($_SESSION['etiqueta_producao']['codigo_completo'] ?? '');
 
+                // Sufixo acrescentado à mensagem do modal de sucesso conforme o
+                // resultado do vínculo ao lote (preenchido mais abaixo) - o modal
+                // só é exibido no fim, depois de sabermos o que realmente aconteceu
+                // (mesclou com etiqueta dupla / vinculou ao lote / caiu na pool).
+                $sufixo_modal = '';
+
                 // Part numbers com etiqueta dupla (ver auth.php) têm duas
                 // etiquetas físicas por peça - se a mesma pessoa acabou de
                 // bipar o mesmo part number e essa bipagem ainda está livre
                 // (sem lote), a leitura atual é a 2ª etiqueta da mesma peça:
                 // mescla com a existente em vez de criar uma bipagem extra,
                 // para não atrapalhar a contagem na hora de montar o lote.
-                $duplicidade_confirmada = !empty($_SESSION['etiqueta_producao']['duplicidade_confirmada']);
-                // Leitura com duplicidade confirmada nunca é mesclada: é uma peça
-                // física própria, que o operador atestou.
-                $bipagem_para_mesclar = ($eh_dupla_esperado && !$duplicidade_confirmada)
+                $bipagem_para_mesclar = $eh_dupla_esperado
                     ? buscar_bipagem_livre_recente($part_number_esperado, $usuario)
                     : null;
 
@@ -741,21 +746,21 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
                     log_message("info", "{$tag_log}ETIQUETA DUPLA - PartNumber: $part_number_esperado, 2ª etiqueta mesclada com a bipagem #{$bipagem_para_mesclar['id']} (usuário: $usuario) - não gerou bipagem extra");
                 } else {
+                    // Toda bipagem entra livre (pool). O lote é pré-montado pela
+                    // importação de NF-e/XML e o líder o completa depois em
+                    // lote_bipagens.php, escolhendo entre as bipagens já feitas -
+                    // e só entram as de part number que faz parte do lote
+                    // cadastrado (ver adicionar_bipagens_lote() em auth.php).
                     try {
                         // Modo "permitir duplicadas": se esta etiqueta já foi liberada
                         // antes, o código vai para etiqueta_producao_duplicada (o
                         // índice único de etiqueta_producao recusaria o INSERT).
                         $etiqueta_ja_liberada = false;
-                        if (permitir_duplicadas_ativo() && !$eh_dupla_esperado && $codigo_etiqueta_para_registro !== null && $codigo_etiqueta_para_registro !== '') {
+                        if (permitir_duplicadas_ativo() && $codigo_etiqueta_para_registro !== null && $codigo_etiqueta_para_registro !== '') {
                             $stmt_ja = $conn->prepare("SELECT 1 FROM validacoes WHERE etiqueta_producao = ? AND resultado = 'LIBERADO' LIMIT 1");
                             $stmt_ja->execute([$codigo_etiqueta_para_registro]);
                             $etiqueta_ja_liberada = $stmt_ja->fetchColumn() !== false;
                             $stmt_ja->closeCursor();
-                        }
-                        // Duplicidade confirmada pelo operador (Colômbia): mesmo tratamento -
-                        // código em etiqueta_producao_duplicada, fora do índice único.
-                        if ($duplicidade_confirmada && $codigo_etiqueta_para_registro !== null && $codigo_etiqueta_para_registro !== '') {
-                            $etiqueta_ja_liberada = true;
                         }
 
                         $stmt = $conn->prepare("INSERT INTO validacoes (part_number1, part_number2, resultado, data, hora, usuario, codigo_expedicao, etiqueta_producao, eh_etiqueta_dupla, duplicidade_confirmada, etiqueta_producao_duplicada) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
@@ -767,51 +772,35 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                             $hr,
                             $usuario,
                             $codigo_expedicao,
-                            $etiqueta_ja_liberada ? null : $codigo_etiqueta_para_registro,
+                            // Etiqueta dupla mantém o código em etiqueta_producao (fora do índice único).
+                            ($etiqueta_ja_liberada && !$eh_dupla_esperado) ? null : $codigo_etiqueta_para_registro,
                             $eh_dupla_esperado ? 1 : 0,
                             $etiqueta_ja_liberada ? 1 : 0,
                             $etiqueta_ja_liberada ? $codigo_etiqueta_para_registro : null
                         ]);
 
                         $tag_dupla = $eh_dupla_esperado ? " [ETIQUETA DUPLA - 1ª leitura]" : "";
-                        if ($duplicidade_confirmada) {
-                            $tag_dupla .= " [DUPLICIDADE CONFIRMADA PELO OPERADOR]";
-                        }
                         log_message("info", "{$tag_log}VALIDAÇÃO BEM-SUCEDIDA{$tag_dupla} - PartNumber Esperado: $part_number_esperado, Encontrado em: $codigo_expedicao - CARGA LIBERADA");
                     } catch(PDOException $e) {
                         // Índice único de etiqueta_producao (ver conexão acima) barrou esta
                         // gravação: outra requisição liberou a MESMA etiqueta física primeiro,
                         // entre a checagem de duplicidade (passo 1) e este insert (passo 2) -
-                        // ver 'ler_etiqueta_producao'. O modal de sucesso já foi preparado
-                        // acima achando que ia dar certo; desfaz isso e avisa o usuário, em
-                        // vez de deixar a tela dizer "CARGA LIBERADA" sem ter sido gravada.
+                        // ver 'ler_etiqueta_producao'.
                         if (strpos($e->getMessage(), 'UNIQUE constraint failed') !== false) {
-                            // Limpa também etiqueta_producao/etiqueta_expedicao - não só o
-                            // banner de topo, mas a caixa de comparação do rodapé da página
-                            // (renderizada a partir dessas duas) também afirmaria "CARGA
-                            // LIBERADA PARA DESPACHO", o que seria falso aqui: nada foi
-                            // gravado. Isso joga a tela de volta pro estado inicial (Passo 1),
-                            // mostrando só o aviso abaixo - mesmo comportamento já usado
-                            // quando a duplicidade é detectada na leitura (passo 1).
-                            $codigo_duplicado = $_SESSION['etiqueta_producao']['codigo_completo'] ?? '';
-                            unset($_SESSION['modal_sucesso'], $_SESSION['etiqueta_producao'], $_SESSION['etiqueta_expedicao']);
-                            $_SESSION['resultado_validacao'] = null;
-                            $_SESSION['aviso'] = "Esta etiqueta de produção já foi bipada e liberada por outra pessoa nesse instante. Não é permitido ler a mesma etiqueta duas vezes.";
-                            log_message("warning", "{$tag_log}Duplicidade detectada no momento da gravação (corrida entre duas leituras simultâneas) - Código: $codigo_duplicado, PartNumber: $part_number_esperado, Usuário: $usuario");
-
-                            // Mesmo registro de tentativa bloqueada usado em 'ler_etiqueta_producao'
-                            // (ver comentário lá) - aqui é o caso raro de corrida entre 2 leituras
-                            // simultâneas da mesma etiqueta, detectado só na hora de gravar.
-                            try {
-                                $conn->prepare("INSERT INTO validacoes (part_number1, part_number2, resultado, data, hora, usuario, codigo_expedicao, etiqueta_producao, eh_etiqueta_dupla) VALUES (?, ?, 'DUPLICADO', ?, ?, ?, ?, ?, ?)")
-                                    ->execute([$part_number_esperado, '-', $dt, $hr, $usuario, $codigo_expedicao, $codigo_duplicado, $eh_dupla_esperado ? 1 : 0]);
-                            } catch (PDOException $e2) {
-                                log_message("error", "Erro ao registrar tentativa de duplicidade (corrida): " . $e2->getMessage());
-                            }
+                            tratar_corrida_etiqueta_duplicada($conn, $part_number_esperado, $codigo_expedicao, $eh_dupla_esperado, $usuario, $dt, $hr, $tag_log);
                         } else {
                             log_message("error", "Erro ao inserir no banco de dados: " . $e->getMessage());
                         }
                     }
+                }
+
+                // Só chega aqui com $_SESSION['resultado_validacao'] ainda setado se
+                // nenhum dos caminhos acima o limpou (ver tratar_corrida_etiqueta_duplicada) -
+                // ou seja, se a gravação realmente aconteceu. O modal reflete o que de
+                // fato aconteceu (mesclou / vinculou / caiu na pool), não mais uma
+                // suposição feita antes do INSERT.
+                if ($_SESSION['resultado_validacao'] !== null) {
+                    mostrar_modal_sucesso($mensagem_sucesso . $sufixo_modal);
                 }
 
             } else {
@@ -856,40 +845,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             
             break;
             
-        case 'confirmar_duplicidade':
-            $pendente = $_SESSION['duplicidade_pendente'] ?? null;
-            if (!$pendente) {
-                break;
-            }
-            unset($_SESSION['duplicidade_pendente']);
-            $_SESSION['etiqueta_producao'] = [
-                'codigo_completo' => $pendente['codigo_completo'],
-                'part_number' => $pendente['part_number'],
-                'origem_colombia' => false,
-                'duplicidade_confirmada' => true,
-            ];
-            unset($_SESSION['etiqueta_expedicao'], $_SESSION['resultado_validacao']);
-            log_message("warning", "[COLÔMBIA] Duplicidade CONFIRMADA pelo operador - Código: {$pendente['codigo_completo']}, PartNumber: {$pendente['part_number']}, Usuário: " . ($_SESSION['usuario'] ?? 'SISTEMA'));
-            break;
-
-        case 'cancelar_duplicidade':
-            $pendente = $_SESSION['duplicidade_pendente'] ?? null;
-            if (!$pendente) {
-                break;
-            }
-            unset($_SESSION['duplicidade_pendente']);
-            $usuario_cancel = $_SESSION['usuario'] ?? 'SISTEMA';
-            $_SESSION['aviso'] = "Leitura cancelada: etiqueta de produção já bipada e liberada anteriormente.";
-            log_message("warning", "[COLÔMBIA] Duplicidade CANCELADA pelo operador - Código: {$pendente['codigo_completo']}, PartNumber: {$pendente['part_number']}, Usuário: $usuario_cancel");
-            // Mesmo registro de tentativa bloqueada do fluxo normal (resultado DUPLICADO).
-            try {
-                $conn->prepare("INSERT INTO validacoes (part_number1, part_number2, resultado, data, hora, usuario, codigo_expedicao, etiqueta_producao, eh_etiqueta_dupla) VALUES (?, ?, 'DUPLICADO', ?, ?, ?, ?, ?, ?)")
-                    ->execute([$pendente['part_number'], '-', date('Y-m-d'), date('H:i:s'), $usuario_cancel, '', $pendente['codigo_completo'], !empty($pendente['eh_dupla']) ? 1 : 0]);
-            } catch (PDOException $e) {
-                log_message("error", "Erro ao registrar duplicidade cancelada: " . $e->getMessage());
-            }
-            break;
-
         case 'alternar_duplicadas':
             if (!usuario_e_admin()) {
                 $_SESSION['aviso'] = "Somente administradores podem alterar esta configuração.";
@@ -911,8 +866,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $_SESSION['etiqueta_expedicao'],
                 $_SESSION['resultado_validacao'],
                 $_SESSION['modal_erro'],
-                $_SESSION['modal_sucesso'],
-                $_SESSION['duplicidade_pendente']
+                $_SESSION['modal_sucesso']
             );
             break;
             
@@ -972,6 +926,11 @@ if (isset($_GET['exportar'])) {
     }
 }
 
+// A bipagem não tem mais seleção de lote: toda leitura entra na pool e o líder
+// completa o lote (pré-montado pela importação de NF-e/XML) em lote_bipagens.php.
+// Limpa qualquer resquício da versão antiga com lote preso na sessão.
+unset($_SESSION['lote_bipagem_id'], $_SESSION['bipagem_pool_contador']);
+
 // ===== INICIALIZAR DADOS =====
 $etiqueta_producao = $_SESSION['etiqueta_producao'] ?? null;
 $etiqueta_expedicao = $_SESSION['etiqueta_expedicao'] ?? null;
@@ -980,7 +939,6 @@ $aviso = $_SESSION['aviso'] ?? null;
 $modal_erro = $_SESSION['modal_erro'] ?? null;
 $modal_sucesso = $_SESSION['modal_sucesso'] ?? null;
 $modo_duplicadas = usuario_e_admin() ? permitir_duplicadas_ativo() : false;
-$duplicidade_pendente = $_SESSION['duplicidade_pendente'] ?? null;
 
 // Limpar mensagens temporárias
 unset($_SESSION['aviso'], $_SESSION['modal_erro'], $_SESSION['modal_sucesso']);
@@ -1296,7 +1254,7 @@ if (usuario_e_lider_ou_admin()) {
                             </a></li>
                             <?php if (usuario_e_lider_ou_admin()): ?>
                             <li><hr class="dropdown-divider"></li>
-                            <li><a class="dropdown-item" href="lotes.php">
+                            <li><a class="dropdown-item" href="upload_xml.php">
                                 <i class="fas fa-boxes"></i> Criar Lote
                             </a></li>
                             <li><a class="dropdown-item" href="dashboard.php">
@@ -1416,9 +1374,6 @@ if (usuario_e_lider_ou_admin()) {
                     
                     <?php if ($etiqueta_producao): ?>
                     <div class="mt-3 text-center">
-                        <?php if (!empty($etiqueta_producao['duplicidade_confirmada'])): ?>
-                        <span class="badge bg-danger mb-2"><i class="fas fa-exclamation-triangle"></i> DUPLICIDADE CONFIRMADA PELO OPERADOR</span><br>
-                        <?php endif; ?>
                         <?php if (!empty($etiqueta_producao['origem_colombia'])): ?>
                         <span class="badge bg-warning text-dark mb-2">🇨🇴 CÓDIGO COLÔMBIA (equivalência)</span><br>
                         <?php endif; ?>
@@ -1739,10 +1694,7 @@ if (usuario_e_lider_ou_admin()) {
                                 <?php $identificacao_yorozu = identificar_part_number_yorozu($validacao['part_number1'], $validacao['part_number2']); ?>
                                 <tr>
                                     <td><?php echo $validacao['id']; ?></td>
-                                    <td>
-                                        <span class="badge bg-dark"><?php echo htmlspecialchars($validacao['part_number1']); ?></span>
-                                        <?php echo badge_duplicidade_confirmada($validacao); ?>
-                                    </td>
+                                    <td><span class="badge bg-dark"><?php echo htmlspecialchars($validacao['part_number1']); ?></span></td>
                                     <td><span class="badge bg-secondary"><?php echo htmlspecialchars($validacao['part_number2']); ?></span></td>
                                     <td>
                                         <?php if ($validacao['resultado'] === 'LIBERADO'): ?>
@@ -1816,41 +1768,6 @@ if (usuario_e_lider_ou_admin()) {
             </div>
         </div>
     </div>
-
-    <!-- Modal Duplicidade Colômbia (no meio da tela, exige Cancelar ou Aceitar) -->
-    <?php if ($duplicidade_pendente): ?>
-    <div class="modal fade" id="modalDuplicidade" tabindex="-1" data-bs-backdrop="static" data-bs-keyboard="false">
-        <div class="modal-dialog modal-dialog-centered modal-lg">
-            <div class="modal-content border-warning border-3">
-                <div class="modal-header bg-warning border-0">
-                    <h5 class="modal-title fw-bold">
-                        <i class="fas fa-exclamation-triangle"></i> 🇨🇴 ETIQUETA DUPLICADA - CONFIRMAR LEITURA
-                    </h5>
-                </div>
-                <div class="modal-body text-center py-4">
-                    <i class="fas fa-copy fa-4x text-warning mb-3"></i>
-                    <h4>Esta etiqueta já foi bipada e liberada anteriormente.</h4>
-                    <p class="mb-1">Part Number:</p>
-                    <div class="part-number-display"><?php echo htmlspecialchars($duplicidade_pendente['part_number']); ?></div>
-                    <div class="text-muted mt-2"><small>Código completo: <?php echo htmlspecialchars($duplicidade_pendente['codigo_completo']); ?></small></div>
-                    <p class="mt-4 mb-0 fs-5"><strong>Realmente é uma nova peça?</strong><br>
-                        <small class="text-muted">Ao aceitar, a leitura segue normalmente e fica registrada com a ressalva "duplicidade confirmada pelo operador".</small>
-                    </p>
-                </div>
-                <div class="modal-footer border-0 justify-content-center gap-3 pb-4">
-                    <form method="POST" action="">
-                        <input type="hidden" name="action" value="cancelar_duplicidade">
-                        <button type="submit" class="btn btn-danger btn-lg px-5"><i class="fas fa-times"></i> Cancelar</button>
-                    </form>
-                    <form method="POST" action="">
-                        <input type="hidden" name="action" value="confirmar_duplicidade">
-                        <button type="submit" class="btn btn-success btn-lg px-5"><i class="fas fa-check"></i> Aceitar</button>
-                    </form>
-                </div>
-            </div>
-        </div>
-    </div>
-    <?php endif; ?>
 
     <!-- Modal Erro (aparece automaticamente) -->
     <?php if ($modal_erro): ?>
@@ -1979,9 +1896,6 @@ if (usuario_e_lider_ou_admin()) {
         });
         
         // Inicializar modais automáticos
-        <?php if ($duplicidade_pendente): ?>
-        new bootstrap.Modal(document.getElementById('modalDuplicidade'), { backdrop: 'static', keyboard: false }).show();
-        <?php endif; ?>
         <?php if ($modal_erro): ?>
         var modalErro = new bootstrap.Modal(document.getElementById('modalErroAuto'));
         modalErro.show();
@@ -2014,9 +1928,10 @@ if (usuario_e_lider_ou_admin()) {
         highlightPartNumber();
         <?php endif; ?>
     </script>
+<?php $voltar_sem_botao = true; include __DIR__ . '/voltar.php'; ?>
 </body>
 </html>
 <?php
 // Fechar conexão
 $conn = null;
-?>
+?>

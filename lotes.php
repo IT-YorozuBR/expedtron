@@ -178,6 +178,8 @@ if (usuario_e_admin()) {
                 <div style="color:#bdc3c7;">Logado como: <?php echo htmlspecialchars(usuario_logado()); ?></div>
             </div>
             <div>
+                <a href="upload_edi.php" class="btn btn-outline-light me-2"><i class="fas fa-file-import"></i> Importar Pedido EDI</a>
+                <a href="upload_xml.php" class="btn btn-outline-light me-2"><i class="fas fa-file-code"></i> Importar NF-e (XML)</a>
                 <a href="dashboard.php" class="btn btn-outline-light me-2"><i class="fas fa-chart-bar"></i> Dashboard</a>
                 <a href="leituras.php" class="btn btn-outline-light me-2"><i class="fas fa-list-check"></i> Leituras</a>
                 <a href="partnumbers_duplos.php" class="btn btn-outline-light me-2"><i class="fas fa-copy"></i> Etiqueta Dupla</a>
@@ -255,7 +257,6 @@ if (usuario_e_admin()) {
                     <td><?php echo (int)$b['id']; ?></td>
                     <td>
                         <?php echo lotes_badge_pn_producao($b['part_number1'], $b['part_number2'], $mapa_equivalencia); ?>
-                        <?php echo badge_duplicidade_confirmada($b); ?>
                         <?php if ((int)$b['etiquetas_lidas'] > 1): ?>
                         <span class="badge bg-info text-dark" title="<?php echo (int)$b['etiquetas_lidas']; ?> etiquetas lidas para esta peça, contadas como 1 bipagem">
                             <i class="fas fa-copy"></i> x<?php echo (int)$b['etiquetas_lidas']; ?>
@@ -507,5 +508,6 @@ if (usuario_e_admin()) {
             }
         });
     </script>
+<?php include __DIR__ . '/voltar.php'; ?>
 </body>
 </html>

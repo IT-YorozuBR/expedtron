@@ -6,3 +6,6 @@
 *.db-shm
 /data/
 /backups/
+
+# Exemplos com dados reais de NF-e/EDI: ficam so na maquina
+/exemplos/

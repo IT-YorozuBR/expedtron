@@ -7,6 +7,8 @@ exigir_lider();
 
 $conn = get_auth_conn();
 
+$eh_admin = usuario_e_admin();
+
 $filtro_resultado = $_GET['resultado'] ?? '';
 if (!in_array($filtro_resultado, ['LIBERADO', 'REJEITADO', 'DUPLICADO'], true)) {
     $filtro_resultado = '';
@@ -18,6 +20,11 @@ $dt_fim = trim($_GET['dt_fim'] ?? '');
 
 $condicoes = [];
 $params = [];
+
+// Leituras desabilitadas para lote (elegivel_lote = 0) só aparecem para o admin.
+if (!$eh_admin) {
+    $condicoes[] = 'elegivel_lote = 1';
+}
 
 if ($filtro_resultado !== '') {
     $condicoes[] = 'resultado = ?';
@@ -211,6 +218,8 @@ function leituras_url_sem($chaves) {
         .filtro-toggle[aria-expanded="true"] .filtro-toggle-icon {
             transform: rotate(180deg);
         }
+        .leitura-desabilitada > td { background-color: #f1f3f5; }
+        .leitura-desabilitada > td:not(:first-child) { opacity: .5; }
         .leitura-duplicada-toggle {
             cursor: pointer;
         }
@@ -234,7 +243,7 @@ function leituras_url_sem($chaves) {
             </div>
             <div>
                 <a href="dashboard.php" class="btn btn-outline-light me-2"><i class="fas fa-chart-bar"></i> Dashboard</a>
-                <a href="lotes.php" class="btn btn-outline-light me-2"><i class="fas fa-boxes"></i> Criar Lote</a>
+                <a href="upload_xml.php" class="btn btn-outline-light me-2"><i class="fas fa-boxes"></i> Criar Lote</a>
                 <a href="Expedicao.php" class="btn btn-outline-light me-2"><i class="fas fa-arrow-left"></i> Voltar</a>
                 <a href="logout.php" class="btn btn-outline-light"><i class="fas fa-sign-out-alt"></i> Sair</a>
             </div>
@@ -362,7 +371,7 @@ function leituras_url_sem($chaves) {
             </div>
         </div>
 
-        <div class="barra-acoes d-flex justify-content-end align-items-center flex-wrap gap-2">
+        <div class="barra-acoes d-flex justify-content-between align-items-center flex-wrap gap-2">
             <span class="badge bg-secondary"><?php echo $total_leituras; ?> leitura(s) <?php echo $tem_filtro_ativo ? 'encontrada(s)' : 'no total'; ?></span>
         </div>
 
@@ -398,19 +407,25 @@ function leituras_url_sem($chaves) {
                         <tbody>
                             <?php foreach ($leituras as $l): ?>
                             <?php
+                            $leitura_desabilitada = (int)($l['elegivel_lote'] ?? 1) === 0;
                             $historico_desta = [];
                             if ($l['resultado'] === 'DUPLICADO' && !empty($l['etiqueta_producao']) && isset($historico_por_etiqueta[$l['etiqueta_producao']])) {
                                 $historico_desta = $historico_por_etiqueta[$l['etiqueta_producao']];
                                 unset($historico_desta[$l['id']]);
                             }
                             $tem_historico = !empty($historico_desta);
+                            $classe_tr = $leitura_desabilitada ? 'leitura-desabilitada' : ($l['_colombia'] ? 'table-warning' : '');
+                            $classe_tr .= $tem_historico ? ' leitura-duplicada-toggle' : '';
                             ?>
-                            <tr class="<?php echo $l['_colombia'] ? 'table-warning' : ''; ?><?php echo $tem_historico ? ' leitura-duplicada-toggle' : ''; ?>"
+                            <tr class="<?php echo trim($classe_tr); ?>"
                                 <?php if ($tem_historico): ?>role="button" tabindex="0" data-toggle-hist="hist-<?php echo (int)$l['id']; ?>" title="Clique para ver as outras leituras desta mesma etiqueta"<?php endif; ?>>
                                 <td>
                                     <?php echo (int)$l['id']; ?>
                                     <?php if ($tem_historico): ?>
                                     <i class="fas fa-chevron-down small text-muted leitura-duplicada-icone"></i>
+                                    <?php endif; ?>
+                                    <?php if ($leitura_desabilitada): ?>
+                                    <br><span class="badge bg-dark" title="Não aparece na criação de lote"><i class="fas fa-ban"></i> fora de lote</span>
                                     <?php endif; ?>
                                 </td>
                                 <?php
@@ -430,7 +445,9 @@ function leituras_url_sem($chaves) {
                                         <i class="fas fa-clone"></i> Dupla
                                     </span>
                                     <?php endif; ?>
-                                    <?php echo badge_duplicidade_confirmada($l); ?>
+                                    <?php if (!empty($l['duplicidade_confirmada'])): ?>
+                                    <span class="badge bg-danger" title="Etiqueta já liberada antes, aceita com o modo 'permitir duplicadas' ligado<?php echo !empty($l['etiqueta_producao_duplicada']) ? ' - Código: ' . htmlspecialchars($l['etiqueta_producao_duplicada']) : ''; ?>"><i class="fas fa-exclamation-triangle"></i> Duplicada aceita</span>
+                                    <?php endif; ?>
                                     <?php if ((int)$l['etiquetas_lidas'] > 1): ?>
                                     <span class="badge bg-info text-dark" title="<?php echo (int)$l['etiquetas_lidas']; ?> etiquetas lidas para esta peça, contadas como 1 bipagem">
                                         <i class="fas fa-copy"></i> x<?php echo (int)$l['etiquetas_lidas']; ?>
@@ -582,5 +599,6 @@ function leituras_url_sem($chaves) {
             });
         });
     </script>
+<?php include __DIR__ . '/voltar.php'; ?>
 </body>
 </html>

@@ -176,5 +176,6 @@ $partnumbers = listar_partnumbers_etiqueta_dupla();
     </div>
 
     <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.1.3/dist/js/bootstrap.bundle.min.js"></script>
+<?php include __DIR__ . '/voltar.php'; ?>
 </body>
 </html>

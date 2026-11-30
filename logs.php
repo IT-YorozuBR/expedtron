@@ -155,5 +155,6 @@ function classe_nivel_log($nivel) {
 
         <?php paginacao_html($pg['pagina_atual'], $pg['total_paginas'], $pg['tamanho_pagina'], $opcoes_tamanho_pagina); ?>
     </div>
+<?php include __DIR__ . '/voltar.php'; ?>
 </body>
 </html>

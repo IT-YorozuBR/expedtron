@@ -96,5 +96,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             </form>
         </div>
     </div>
+<?php $voltar_apenas_limpar = true; include __DIR__ . '/voltar.php'; ?>
 </body>
 </html>

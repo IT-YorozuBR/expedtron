@@ -1,0 +1,203 @@
+ETIQUETAS DE TESTE - 10 NOTAS DE PRODUCAO (PN com espaco na NF-e x PN truncado na bipagem)
+==============================================================================
+
+XMLs: xml/teste/notas_producao/  (NF-e 98001 a 98010)
+Ambiente de teste: cada linha <det> da nota pede 1 peca (ver upload_xml.php), entao
+bipe UMA peca por linha <det>. 98001 a 98008 = Honda (PN com espaco), 98009/98010 = Renault (controle).
+Fluxo: upload_xml.php (subir os XMLs) -> Expedicao.php (bipar Producao e depois Expedicao) -> vincular ao lote.
+
+Resultado esperado: todas as bipagens LIBERADAS, vinculam ao lote da nota certa e o progresso fecha 100%.
+O 'PN gravado' abaixo e o que o sistema grava hoje (10 chars) - e justamente o que antes nao casava com a nota.
+Cada etiqueta de producao e unica (nao reler).
+
+------------------------------------------------------------------------------
+NF-e 98001  (3 linhas)
+------------------------------------------------------------------------------
+Linha 1 - 50200T14 M010M1
+    Producao:  B8150200T14M010M112M09000001
+    Expedicao: P50200T14 M010M1 N000098001 1 001
+    PN gravado esperado: 50200T14M0
+Linha 2 - 50200T14 M010M1
+    Producao:  B7B50200T14M010M112M09000002
+    Expedicao: P50200T14 M010M1 N000098001 1 002
+    PN gravado esperado: 50200T14M0
+Linha 3 - 50200T14 M010M1
+    Producao:  B8150200T14M010M112M09000003
+    Expedicao: P50200T14 M010M1 N000098001 1 003
+    PN gravado esperado: 50200T14M0
+
+------------------------------------------------------------------------------
+NF-e 98002  (4 linhas)
+------------------------------------------------------------------------------
+Linha 1 - 51360T14 M020
+    Producao:  B8151360T14M02012M09000004
+    Expedicao: P51360T14 M020 N000098002 1 001
+    PN gravado esperado: 51360T14M0
+Linha 2 - 51360T14 M020
+    Producao:  B7B51360T14M02012M09000005
+    Expedicao: P51360T14 M020 N000098002 1 002
+    PN gravado esperado: 51360T14M0
+Linha 3 - 51350T14 M020
+    Producao:  B8151350T14M02012M09000006
+    Expedicao: P51350T14 M020 N000098002 1 003
+    PN gravado esperado: 51350T14M0
+Linha 4 - 51350T14 M020
+    Producao:  B7B51350T14M02012M09000007
+    Expedicao: P51350T14 M020 N000098002 1 004
+    PN gravado esperado: 51350T14M0
+
+------------------------------------------------------------------------------
+NF-e 98003  (4 linhas)
+------------------------------------------------------------------------------
+Linha 1 - 502003M6 M020M1
+    Producao:  B81502003M6M020M112M09000008
+    Expedicao: P502003M6 M020M1 N000098003 1 001
+    PN gravado esperado: 502003M6M0
+Linha 2 - 502003M6 M020M1
+    Producao:  B7B502003M6M020M112M09000009
+    Expedicao: P502003M6 M020M1 N000098003 1 002
+    PN gravado esperado: 502003M6M0
+Linha 3 - 513503M6 M020
+    Producao:  B81513503M6M02012M09000010
+    Expedicao: P513503M6 M020 N000098003 1 003
+    PN gravado esperado: 513503M6M0
+Linha 4 - 513603M6 M020
+    Producao:  B7B513603M6M02012M09000011
+    Expedicao: P513603M6 M020 N000098003 1 004
+    PN gravado esperado: 513603M6M0
+
+------------------------------------------------------------------------------
+NF-e 98004  (6 linhas)
+------------------------------------------------------------------------------
+Linha 1 - 50200T14 M010M1
+    Producao:  B8150200T14M010M112M09000012
+    Expedicao: P50200T14 M010M1 N000098004 1 001
+    PN gravado esperado: 50200T14M0
+Linha 2 - 51350T14 M020
+    Producao:  B7B51350T14M02012M09000013
+    Expedicao: P51350T14 M020 N000098004 1 002
+    PN gravado esperado: 51350T14M0
+Linha 3 - 51360T14 M020
+    Producao:  B8151360T14M02012M09000014
+    Expedicao: P51360T14 M020 N000098004 1 003
+    PN gravado esperado: 51360T14M0
+Linha 4 - 502003M6 M020M1
+    Producao:  B7B502003M6M020M112M09000015
+    Expedicao: P502003M6 M020M1 N000098004 1 004
+    PN gravado esperado: 502003M6M0
+Linha 5 - 513503M6 M020
+    Producao:  B81513503M6M02012M09000016
+    Expedicao: P513503M6 M020 N000098004 1 005
+    PN gravado esperado: 513503M6M0
+Linha 6 - 513603M6 M020
+    Producao:  B7B513603M6M02012M09000017
+    Expedicao: P513603M6 M020 N000098004 1 006
+    PN gravado esperado: 513603M6M0
+
+------------------------------------------------------------------------------
+NF-e 98005  (3 linhas)
+------------------------------------------------------------------------------
+Linha 1 - 51220T00 T010M1
+    Producao:  B8151220T00T010M112M09000018
+    Expedicao: P51220T00 T010M1 N000098005 1 001
+    PN gravado esperado: 51220T00T0
+Linha 2 - 51391T00 T011M1
+    Producao:  B7B51391T00T011M112M09000019
+    Expedicao: P51391T00 T011M1 N000098005 1 002
+    PN gravado esperado: 51391T00T0
+Linha 3 - 51392T00 T011M1
+    Producao:  B8151392T00T011M112M09000020
+    Expedicao: P51392T00 T011M1 N000098005 1 003
+    PN gravado esperado: 51392T00T0
+
+------------------------------------------------------------------------------
+NF-e 98006  (4 linhas)
+------------------------------------------------------------------------------
+Linha 1 - 50200T14 M010M1
+    Producao:  B8150200T14M010M112M09000021
+    Expedicao: P50200T14 M010M1 N000098006 1 001
+    PN gravado esperado: 50200T14M0
+Linha 2 - 50200T14 M010M1
+    Producao:  B7B50200T14M010M112M09000022
+    Expedicao: P50200T14 M010M1 N000098006 1 002
+    PN gravado esperado: 50200T14M0
+Linha 3 - 502003M6 M020M1
+    Producao:  B81502003M6M020M112M09000023
+    Expedicao: P502003M6 M020M1 N000098006 1 003
+    PN gravado esperado: 502003M6M0
+Linha 4 - 502003M6 M020M1
+    Producao:  B7B502003M6M020M112M09000024
+    Expedicao: P502003M6 M020M1 N000098006 1 004
+    PN gravado esperado: 502003M6M0
+
+------------------------------------------------------------------------------
+NF-e 98007  (2 linhas)
+------------------------------------------------------------------------------
+Linha 1 - 51350T14 M020
+    Producao:  B8151350T14M02012M09000025
+    Expedicao: P51350T14 M020 N000098007 1 001
+    PN gravado esperado: 51350T14M0
+Linha 2 - 51360T14 M020
+    Producao:  B7B51360T14M02012M09000026
+    Expedicao: P51360T14 M020 N000098007 1 002
+    PN gravado esperado: 51360T14M0
+
+------------------------------------------------------------------------------
+NF-e 98008  (5 linhas)
+------------------------------------------------------------------------------
+Linha 1 - 513503M6 M020
+    Producao:  B81513503M6M02012M09000027
+    Expedicao: P513503M6 M020 N000098008 1 001
+    PN gravado esperado: 513503M6M0
+Linha 2 - 513503M6 M020
+    Producao:  B7B513503M6M02012M09000028
+    Expedicao: P513503M6 M020 N000098008 1 002
+    PN gravado esperado: 513503M6M0
+Linha 3 - 513603M6 M020
+    Producao:  B81513603M6M02012M09000029
+    Expedicao: P513603M6 M020 N000098008 1 003
+    PN gravado esperado: 513603M6M0
+Linha 4 - 513603M6 M020
+    Producao:  B7B513603M6M02012M09000030
+    Expedicao: P513603M6 M020 N000098008 1 004
+    PN gravado esperado: 513603M6M0
+Linha 5 - 50200T14 M010M1
+    Producao:  B8150200T14M010M112M09000031
+    Expedicao: P50200T14 M010M1 N000098008 1 005
+    PN gravado esperado: 50200T14M0
+
+------------------------------------------------------------------------------
+NF-e 98009  (3 linhas)
+------------------------------------------------------------------------------
+Linha 1 - 544015RA0A
+    Producao:  B81544015RA0A12M09000032
+    Expedicao: P544015RA0A N000098009 1 001
+    PN gravado esperado: 544015RA0A
+Linha 2 - 555015RA0D
+    Producao:  B7B555015RA0D12M09000033
+    Expedicao: P555015RA0D N000098009 1 002
+    PN gravado esperado: 555015RA0D
+Linha 3 - 562303068R
+    Producao:  B81562303068R12M09000034
+    Expedicao: P562303068R N000098009 1 003
+    PN gravado esperado: 562303068R
+
+------------------------------------------------------------------------------
+NF-e 98010  (4 linhas)
+------------------------------------------------------------------------------
+Linha 1 - 544015RA0A
+    Producao:  B81544015RA0A12M09000035
+    Expedicao: P544015RA0A N000098010 1 001
+    PN gravado esperado: 544015RA0A
+Linha 2 - 544015RA0A
+    Producao:  B7B544015RA0A12M09000036
+    Expedicao: P544015RA0A N000098010 1 002
+    PN gravado esperado: 544015RA0A
+Linha 3 - 555015RA0D
+    Producao:  B81555015RA0D12M09000037
+    Expedicao: P555015RA0D N000098010 1 003
+    PN gravado esperado: 555015RA0D
+Linha 4 - 555015RA0D
+    Producao:  B7B555015RA0D12M09000038
+    Expedicao: P555015RA0D N000098010 1 004
+    PN gravado esperado: 555015RA0D

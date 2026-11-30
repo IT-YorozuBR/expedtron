@@ -1,188 +1,11 @@
 <?php
+// DASHBOARD DE CARREGAMENTOS: uma linha por caminhão (carregamento), com status, QR de
+// abrir/fechar e as ações do caminhão. As notas (lotes) ficam na página notas.php.
 require_once __DIR__ . '/auth.php';
 require_once __DIR__ . '/paginacao.php';
-require_once __DIR__ . '/xlsx_writer.php';
-require_once __DIR__ . '/parts_yorozu.php';
-require_once __DIR__ . '/codigos_equivalencia.php';
 exigir_lider();
 
 $conn = get_auth_conn();
-
-// ===== CLIENTE POR LOTE =====
-// Descobre o(s) cliente(s) de cada lote a partir dos part numbers das suas
-// bipagens (ver cliente_da_bipagem() em parts_yorozu.php). Feito em PHP
-// porque a identificação cruza planilha + mapa de equivalência + heurística,
-// o que não dá para fazer em SQL. Um lote pode ter mais de um cliente
-// ("misto") ou nenhum identificado.
-$clientes_por_lote = [];
-foreach ($conn->query("SELECT nome FROM lotes")->fetchAll(PDO::FETCH_COLUMN) as $nome_lote) {
-    $clientes_por_lote[$nome_lote] = [];
-}
-$stmt_cli = $conn->query("
-    SELECT lote_nome, part_number1, part_number2
-    FROM validacoes
-    WHERE lote_nome IS NOT NULL AND lote_nome <> ''
-    GROUP BY lote_nome, part_number1, part_number2
-");
-foreach ($stmt_cli->fetchAll(PDO::FETCH_ASSOC) as $r) {
-    $cli = cliente_da_bipagem($r['part_number1'], $r['part_number2']);
-    if ($cli === null) {
-        continue;
-    }
-    $clientes_por_lote[$r['lote_nome']][$cli] = true;
-}
-foreach ($clientes_por_lote as $nome_lote => $set) {
-    $lista = array_keys($set);
-    // ordena pelos clientes conhecidos primeiro, resto em ordem alfabética
-    usort($lista, function ($a, $b) {
-        $ia = array_search($a, CLIENTES_YOROZU_CONHECIDOS, true);
-        $ib = array_search($b, CLIENTES_YOROZU_CONHECIDOS, true);
-        $ia = $ia === false ? 99 : $ia;
-        $ib = $ib === false ? 99 : $ib;
-        return $ia === $ib ? strcmp($a, $b) : $ia - $ib;
-    });
-    $clientes_por_lote[$nome_lote] = $lista;
-}
-
-// Opções do filtro de cliente: união de todos os clientes achados.
-$clientes_disponiveis = [];
-foreach ($clientes_por_lote as $lista) {
-    foreach ($lista as $c) {
-        $clientes_disponiveis[$c] = true;
-    }
-}
-$clientes_disponiveis = array_keys($clientes_disponiveis);
-usort($clientes_disponiveis, function ($a, $b) {
-    $ia = array_search($a, CLIENTES_YOROZU_CONHECIDOS, true);
-    $ib = array_search($b, CLIENTES_YOROZU_CONHECIDOS, true);
-    $ia = $ia === false ? 99 : $ia;
-    $ib = $ib === false ? 99 : $ib;
-    return $ia === $ib ? strcmp($a, $b) : $ia - $ib;
-});
-
-// Valores especiais do filtro além dos nomes de cliente.
-const DASH_CLIENTE_MISTO = '__misto__';
-const DASH_CLIENTE_SEM = '__sem__';
-
-// Um lote é "misto" quando tem part numbers de montadoras diferentes.
-// RENAULT e RENAULT COLÔMBIA são a mesma montadora (só muda o programa/fluxo),
-// então um lote só com esses dois NÃO conta como misto - mesmo assim os dois
-// badges continuam aparecendo.
-function dashboard_lote_e_misto(array $clientes) {
-    $familias = [];
-    foreach ($clientes as $c) {
-        $familias[$c === CLIENTE_RENAULT_COLOMBIA ? 'RENAULT' : $c] = true;
-    }
-    return count($familias) > 1;
-}
-
-// Cor Bootstrap por cliente para os badges da tela.
-function dashboard_cor_cliente($cliente) {
-    switch (strtoupper($cliente)) {
-        case 'RENAULT': return 'bg-warning text-dark';
-        case CLIENTE_RENAULT_COLOMBIA: return 'cli-colombia';
-        case 'NISSAN': return 'bg-danger';
-        case 'HONDA': return 'bg-primary';
-        default: return 'bg-secondary';
-    }
-}
-
-// Badges de cliente de um lote (recebe a lista já ordenada).
-function dashboard_badges_cliente(array $clientes) {
-    if (!$clientes) {
-        return '<span class="text-muted" title="Nenhum part number identificado">—</span>';
-    }
-    $html = '';
-    if (dashboard_lote_e_misto($clientes)) {
-        $html .= '<span class="badge bg-dark me-1" title="Lote com part numbers de montadoras diferentes"><i class="fas fa-triangle-exclamation"></i> MISTO</span>';
-    }
-    foreach ($clientes as $c) {
-        $html .= '<span class="badge ' . dashboard_cor_cliente($c) . ' me-1">' . htmlspecialchars($c) . '</span>';
-    }
-    return $html;
-}
-
-// ===== EXPORTAÇÃO PARA EXCEL (lotes assinados) =====
-// Reaproveita os filtros de busca/data já aplicados na tela (exceto o de
-// status, que é forçado para "assinado"), mas ignora a paginação - traz
-// todos os lotes assinados que batem com o filtro. A Nota fica em primeiro
-// porque é o dado usado para localizar o lote depois.
-if (isset($_GET['exportar'])) {
-    $where_exp = ["l.status = 'assinado'"];
-    $params_exp = [];
-
-    $busca_exp = trim($_GET['busca'] ?? '');
-    if ($busca_exp !== '') {
-        $where_exp[] = "(l.nome LIKE ? OR l.placa LIKE ? OR l.motorista LIKE ? OR l.numero_nota LIKE ?)";
-        $termo_exp = '%' . $busca_exp . '%';
-        array_push($params_exp, $termo_exp, $termo_exp, $termo_exp, $termo_exp);
-    }
-    $data_de_exp = trim($_GET['data_de'] ?? '');
-    if ($data_de_exp !== '') {
-        $where_exp[] = "l.data_expedicao >= ?";
-        $params_exp[] = $data_de_exp;
-    }
-    $data_ate_exp = trim($_GET['data_ate'] ?? '');
-    if ($data_ate_exp !== '') {
-        $where_exp[] = "l.data_expedicao <= ?";
-        $params_exp[] = $data_ate_exp;
-    }
-
-    $cliente_exp = trim($_GET['cliente'] ?? '');
-    if ($cliente_exp !== '') {
-        $nomes_cli_exp = [];
-        foreach ($clientes_por_lote as $nome_lote => $lista_cli) {
-            if ($cliente_exp === DASH_CLIENTE_MISTO) {
-                $ok = dashboard_lote_e_misto($lista_cli);
-            } elseif ($cliente_exp === DASH_CLIENTE_SEM) {
-                $ok = count($lista_cli) === 0;
-            } else {
-                $ok = in_array($cliente_exp, $lista_cli, true);
-            }
-            if ($ok) {
-                $nomes_cli_exp[] = $nome_lote;
-            }
-        }
-        if ($nomes_cli_exp) {
-            $where_exp[] = "l.nome IN (" . implode(',', array_fill(0, count($nomes_cli_exp), '?')) . ")";
-            array_push($params_exp, ...$nomes_cli_exp);
-        } else {
-            $where_exp[] = "1=0";
-        }
-    }
-
-    $stmt_exp = $conn->prepare("SELECT l.* FROM lotes l WHERE " . implode(' AND ', $where_exp) . " ORDER BY l.criado_em DESC");
-    $stmt_exp->execute($params_exp);
-    $lotes_exp = $stmt_exp->fetchAll(PDO::FETCH_ASSOC);
-
-    $linhas_exp = [
-        ['Nota', 'Criado em', 'Placa', 'Motorista', 'Volume', 'Expedição']
-    ];
-    foreach ($lotes_exp as $l) {
-        $linhas_exp[] = [
-            $l['numero_nota'] !== null ? (string)$l['numero_nota'] : '-',
-            (string)$l['criado_em'],
-            $l['placa'] !== null ? (string)$l['placa'] : '-',
-            $l['motorista'] !== null ? (string)$l['motorista'] : '-',
-            $l['volume'] !== null ? (string)$l['volume'] : '-',
-            $l['data_expedicao'] !== null ? (string)$l['data_expedicao'] : '-',
-        ];
-    }
-
-    $filename_exp = "lotes_assinados_" . date('Y-m-d_H-i-s') . ".xlsx";
-    exportar_xlsx_multiplas_planilhas(['Lotes Assinados' => $linhas_exp], $filename_exp);
-}
-
-if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'excluir_lote') {
-    $resultado = excluir_lote((int)($_POST['id'] ?? 0), usuario_logado(), usuario_e_admin());
-    if ($resultado === true) {
-        $_SESSION['sucesso'] = "Lote excluído com sucesso. As bipagens voltaram a ficar disponíveis para um novo lote.";
-    } else {
-        $_SESSION['aviso'] = $resultado;
-    }
-    header('Location: dashboard.php');
-    exit;
-}
 
 $aviso = $_SESSION['aviso'] ?? null;
 $sucesso = $_SESSION['sucesso'] ?? null;
@@ -191,128 +14,219 @@ unset($_SESSION['aviso'], $_SESSION['sucesso']);
 // ===== FILTROS =====
 $busca = trim($_GET['busca'] ?? '');
 $status_filtro = $_GET['status'] ?? '';
-if (!in_array($status_filtro, ['criado', 'aguardando_assinatura', 'assinado'], true)) {
+if (!in_array($status_filtro, ['aberto', 'pronto', 'completo'], true)) {
     $status_filtro = '';
 }
-$data_de = trim($_GET['data_de'] ?? '');
-$data_ate = trim($_GET['data_ate'] ?? '');
 
 $cliente_filtro = trim($_GET['cliente'] ?? '');
-$opcoes_cliente_validas = array_merge($clientes_disponiveis, [DASH_CLIENTE_MISTO, DASH_CLIENTE_SEM]);
-if (!in_array($cliente_filtro, $opcoes_cliente_validas, true)) {
-    $cliente_filtro = '';
+$qr_filtro = $_GET['qr'] ?? '';
+if (!in_array($qr_filtro, ['fechar_pendente', 'finalizado'], true)) {
+    $qr_filtro = '';
 }
+$ordem_filtro = $_GET['ordem'] ?? '';
+if (!in_array($ordem_filtro, ['recentes', 'antigos'], true)) {
+    $ordem_filtro = '';
+}
+$data_de = $_GET['de'] ?? '';
+$data_ate = $_GET['ate'] ?? '';
+if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $data_de)) { $data_de = ''; }
+if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $data_ate)) { $data_ate = ''; }
+if ($data_de !== '' && $data_ate !== '' && $data_de > $data_ate) {
+    list($data_de, $data_ate) = [$data_ate, $data_de];
+}
+$filtros_ativos = ($busca !== '' || $status_filtro !== '' || $cliente_filtro !== '' || $qr_filtro !== ''
+    || $data_de !== '' || $data_ate !== '' || $ordem_filtro !== '');
 
-$tem_filtro_ativo = $busca !== '' || $status_filtro !== '' || $data_de !== '' || $data_ate !== '' || $cliente_filtro !== '';
-
-$where = [];
+$where = ["EXISTS (SELECT 1 FROM lotes lx WHERE lx.caminhao_id = c.id)"];
 $params = [];
-
 if ($busca !== '') {
-    $where[] = "(l.nome LIKE ? OR l.placa LIKE ? OR l.motorista LIKE ? OR l.numero_nota LIKE ?)";
+    // Carregamento, placa/motorista, nota, lote e também part number / RAN / delivery note
+    // dos itens esperados das notas do carregamento.
     $termo = '%' . $busca . '%';
-    array_push($params, $termo, $termo, $termo, $termo);
+    $where[] = "(c.id = ? OR c.placa LIKE ? OR c.motorista LIKE ? OR EXISTS (
+        SELECT 1 FROM lotes lb WHERE lb.caminhao_id = c.id
+          AND (lb.nome LIKE ? OR lb.numero_nota LIKE ? OR lb.placa LIKE ?
+               OR EXISTS (SELECT 1 FROM lote_itens_esperados li WHERE li.lote_id = lb.id
+                          AND (li.part_number LIKE ? OR li.ran_no LIKE ? OR li.delivery_note_no LIKE ?)))))";
+    array_push($params, ctype_digit($busca) ? (int)$busca : 0, $termo, $termo, $termo, $termo, $termo, $termo, $termo, $termo);
 }
 if ($status_filtro !== '') {
-    $where[] = "l.status = ?";
+    $where[] = "c.status = ?";
     $params[] = $status_filtro;
 }
+if ($cliente_filtro !== '') {
+    $where[] = "c.cliente = ?";
+    $params[] = $cliente_filtro;
+}
+if ($qr_filtro === 'fechar_pendente') {
+    $where[] = "c.status = 'completo' AND c.qr_finalizado_em IS NULL";
+} elseif ($qr_filtro === 'finalizado') {
+    $where[] = "c.qr_finalizado_em IS NOT NULL";
+}
 if ($data_de !== '') {
-    $where[] = "l.data_expedicao >= ?";
+    $where[] = "substr(c.criado_em, 1, 10) >= ?";
     $params[] = $data_de;
 }
 if ($data_ate !== '') {
-    $where[] = "l.data_expedicao <= ?";
+    $where[] = "substr(c.criado_em, 1, 10) <= ?";
     $params[] = $data_ate;
 }
-if ($cliente_filtro !== '') {
-    $nomes_cli = [];
-    foreach ($clientes_por_lote as $nome_lote => $lista_cli) {
-        if ($cliente_filtro === DASH_CLIENTE_MISTO) {
-            $ok = dashboard_lote_e_misto($lista_cli);
-        } elseif ($cliente_filtro === DASH_CLIENTE_SEM) {
-            $ok = count($lista_cli) === 0;
-        } else {
-            $ok = in_array($cliente_filtro, $lista_cli, true);
-        }
-        if ($ok) {
-            $nomes_cli[] = $nome_lote;
-        }
-    }
-    if ($nomes_cli) {
-        $where[] = "l.nome IN (" . implode(',', array_fill(0, count($nomes_cli), '?')) . ")";
-        array_push($params, ...$nomes_cli);
-    } else {
-        $where[] = "1=0";
-    }
-}
+// Clientes existentes, para o <select> de cliente.
+$clientes_opcoes = $conn->query("SELECT DISTINCT cliente FROM caminhoes WHERE cliente IS NOT NULL AND cliente <> '' ORDER BY cliente")->fetchAll(PDO::FETCH_COLUMN);
+$where_sql = 'WHERE ' . implode(' AND ', $where);
 
-$where_sql = $where ? ('WHERE ' . implode(' AND ', $where)) : '';
-
-$stmt_total = $conn->prepare("SELECT COUNT(*) FROM lotes l $where_sql");
+$stmt_total = $conn->prepare("SELECT COUNT(*) FROM caminhoes c $where_sql");
 $stmt_total->execute($params);
-$total_lotes = (int)$stmt_total->fetchColumn();
+$total_cams = (int)$stmt_total->fetchColumn();
+$total_cams_geral = (int)$conn->query("SELECT COUNT(*) FROM caminhoes c WHERE EXISTS (SELECT 1 FROM lotes lx WHERE lx.caminhao_id = c.id)")->fetchColumn();
 
 $opcoes_tamanho_pagina = [10, 20, 50, 100];
-$pg = paginacao_calcular($total_lotes, $opcoes_tamanho_pagina, 20);
+$pg = paginacao_calcular($total_cams, $opcoes_tamanho_pagina, 20);
 
-// Só bipagens LIBERADAS entram em lote (ver criar_lote() em auth.php), então
-// basta contar o total - não há "liberados/rejeitados" para distinguir aqui.
-//
-// Ordenação: agrupado por status, na ordem do fluxo do lote (criado ->
-// aguardando_assinatura -> assinado), e dentro de cada grupo por data mais
-// recente primeiro - assim os lotes que ainda precisam de ação (criado,
-// aguardando_assinatura) aparecem antes dos já concluídos (assinado), o que
-// facilita achar o que falta fazer sem precisar filtrar.
-$stmt_lotes = $conn->prepare("
-    SELECT l.*,
-           COUNT(v.id) AS total
-    FROM lotes l
-    LEFT JOIN validacoes v ON v.lote_nome = l.nome
-    $where_sql
-    GROUP BY l.id
-    ORDER BY
-        CASE l.status
-            WHEN 'criado' THEN 1
-            WHEN 'aguardando_assinatura' THEN 2
-            WHEN 'assinado' THEN 3
-            ELSE 4
-        END,
-        l.criado_em DESC
-    LIMIT ? OFFSET ?
-");
+// Ordenação: carregamentos ainda não concluídos primeiro (os mais novos no topo), depois os
+// completos com o QR de fechar ainda pendente, por fim os já encerrados.
+$ordem_sql = "ORDER BY
+        CASE WHEN c.status != 'completo' AND EXISTS (
+                  SELECT 1 FROM lotes lb JOIN validacoes vb ON vb.lote_nome = lb.nome
+                  WHERE lb.caminhao_id = c.id) THEN 0
+             WHEN c.status != 'completo' THEN 1
+             WHEN c.qr_finalizado_em IS NULL THEN 2
+             ELSE 3 END,
+        c.id DESC";
+if ($ordem_filtro === 'recentes') { $ordem_sql = "ORDER BY c.id DESC"; }
+elseif ($ordem_filtro === 'antigos') { $ordem_sql = "ORDER BY c.id ASC"; }
+$stmt_cams = $conn->prepare("SELECT c.id FROM caminhoes c $where_sql $ordem_sql LIMIT ? OFFSET ?");
 $i = 1;
 foreach ($params as $p) {
-    $stmt_lotes->bindValue($i++, $p);
+    $stmt_cams->bindValue($i++, $p);
 }
-$stmt_lotes->bindValue($i++, $pg['tamanho_pagina'], PDO::PARAM_INT);
-$stmt_lotes->bindValue($i++, $pg['offset'], PDO::PARAM_INT);
-$stmt_lotes->execute();
-$lotes = $stmt_lotes->fetchAll(PDO::FETCH_ASSOC);
-
-$total_lotes_geral = (int)$conn->query("SELECT COUNT(*) FROM lotes")->fetchColumn();
-
-$stmt_itens = $conn->prepare("SELECT * FROM validacoes WHERE lote_nome = ? ORDER BY id ASC");
-$stmt_movs = $conn->prepare("SELECT * FROM lote_movimentacoes WHERE lote_id = ? ORDER BY id ASC");
-$itens_por_lote = [];
-$movs_por_lote = [];
-foreach ($lotes as $lote) {
-    $stmt_itens->execute([$lote['nome']]);
-    $itens_por_lote[$lote['id']] = $stmt_itens->fetchAll(PDO::FETCH_ASSOC);
-
-    $stmt_movs->execute([$lote['id']]);
-    $movs_por_lote[$lote['id']] = $stmt_movs->fetchAll(PDO::FETCH_ASSOC);
-}
+$stmt_cams->bindValue($i++, $pg['tamanho_pagina'], PDO::PARAM_INT);
+$stmt_cams->bindValue($i++, $pg['offset'], PDO::PARAM_INT);
+$stmt_cams->execute();
+$caminhoes_da_pagina = array_map('intval', $stmt_cams->fetchAll(PDO::FETCH_COLUMN));
 
 $total_bipagens_livres = (int)$conn->query("SELECT COUNT(*) FROM validacoes WHERE lote_nome IS NULL AND resultado = 'LIBERADO' AND elegivel_lote = 1")->fetchColumn();
 
+// Regra da fila da cancela: calculada aqui para avisar ANTES do clique. null = liberado.
+$motivos_fila = [];
+$caminhoes_info = [];
+$bipagens_por_caminhao = [];
+$stmt_bip = $conn->prepare("SELECT COUNT(v.id) FROM lotes l JOIN validacoes v ON v.lote_nome = l.nome WHERE l.caminhao_id = ?");
+// Carregamento "em andamento" (o que segura a fila da cancela): ganha um card de destaque
+// no topo, separado da lista. Com filtro/busca ativo a lista se comporta como sempre.
+$destaque_id = null;
+$destaque_pend = null;
+if (!$filtros_ativos) {
+    $destaque_pend = caminhao_com_qr_pendente(0);
+    if ($destaque_pend !== null) {
+        $destaque_id = (int)$destaque_pend['id'];
+    }
+}
+$ids_para_carregar = $caminhoes_da_pagina;
+if ($destaque_id !== null && !in_array($destaque_id, $ids_para_carregar, true)) {
+    $ids_para_carregar[] = $destaque_id;
+}
+foreach ($ids_para_carregar as $caminhao_id) {
+    $motivos_fila[$caminhao_id] = motivo_fila_qr_bloqueada($caminhao_id);
+    $lotes_do_caminhao = listar_lotes_do_caminhao($caminhao_id);
+    $caminhoes_info[$caminhao_id] = [
+        'caminhao' => buscar_caminhao($caminhao_id),
+        'lotes' => $lotes_do_caminhao,
+        'total_notas' => count($lotes_do_caminhao),
+        'notas_finalizadas' => count(array_filter($lotes_do_caminhao, function ($l) { return $l['status'] === 'finalizado'; })),
+        // Todas as notas com bipagem completa? Só então dá para confirmar os dados do caminhão.
+        'todas_completas' => !empty($lotes_do_caminhao) && !in_array(false, array_map(function ($l) { return lote_esperado_completo($l['id']); }, $lotes_do_caminhao), true),
+    ];
+    $stmt_bip->execute([$caminhao_id]);
+    $bipagens_por_caminhao[$caminhao_id] = (int)$stmt_bip->fetchColumn();
+}
+
+// Botão de preencher/editar bipagens: link normal, ou "#" + motivo quando o caminhão está
+// bloqueado pela fila (o JS no fim da página mostra o aviso no clique).
+function dash_href_fila(array $motivos_fila, $caminhao_id, $url) {
+    $motivo = $caminhao_id !== null ? ($motivos_fila[$caminhao_id] ?? null) : null;
+    if ($motivo === null) {
+        return 'href="' . $url . '"';
+    }
+    return 'href="#" data-motivo-fila="' . htmlspecialchars($motivo, ENT_QUOTES) . '"';
+}
+
+// Botões de ação de um carregamento (mesmos na linha da tabela e no card de destaque).
+function dash_botoes_caminhao($cid, array $info_caminhao, array $motivos_fila) {
+    $eh_completo_cam = $info_caminhao['caminhao']['status'] === 'completo';
+    $primeiro_lote_id = $info_caminhao['lotes'][0]['id'] ?? 0;
+    $stmt = get_auth_conn()->prepare("SELECT acao, MIN(gerado_em) FROM caminhao_qr_logs WHERE caminhao_id = ? AND acao IN ('ABRIR', 'FECHAR') GROUP BY acao");
+    $stmt->execute([$cid]);
+    $qr_gerado_cam = $stmt->fetchAll(PDO::FETCH_KEY_PAIR);
+?>
+        <?php if ($eh_completo_cam && empty($info_caminhao['caminhao']['qr_finalizado_em']) && fechar_qr_suspenso((int)$cid)): ?>
+        <?php /* QR de fechar suspenso (outro caminhão já liberado para abrir): sem botão. */ ?>
+        <?php elseif ($eh_completo_cam && empty($info_caminhao['caminhao']['qr_finalizado_em'])): ?>
+        <a href="qr_cancela.php?id=<?php echo (int)$cid; ?>&acao=FECHAR" class="btn btn-sm btn-danger" title="Gerar QR para fechar a cancela<?php echo isset($qr_gerado_cam['FECHAR']) ? ' (já gerado em ' . htmlspecialchars($qr_gerado_cam['FECHAR']) . ')' : ''; ?>">
+            <i class="fas fa-qrcode"></i> Fechar<?php echo isset($qr_gerado_cam['FECHAR']) ? ' <i class="fas fa-check"></i>' : ''; ?>
+        </a>
+        <?php elseif ($info_caminhao['todas_completas'] && empty($info_caminhao['caminhao']['qr_finalizado_em'])): ?>
+        <a href="qr_cancela.php?id=<?php echo (int)$cid; ?>&acao=ABRIR" class="btn btn-success btn-abrir-destaque" title="Gerar QR para abrir a cancela (todas as notas completas)<?php echo isset($qr_gerado_cam['ABRIR']) ? ' (já gerado em ' . htmlspecialchars($qr_gerado_cam['ABRIR']) . ')' : ''; ?>">
+            <i class="fas fa-qrcode"></i> Abrir<?php echo isset($qr_gerado_cam['ABRIR']) ? ' <i class="fas fa-check"></i>' : ''; ?>
+        </a>
+        <?php endif; ?>
+        <a href="notas.php?caminhao_id=<?php echo (int)$cid; ?>" class="btn btn-sm btn-outline-secondary" title="Abrir a página de Notas só com as notas deste carregamento"><i class="fas fa-file-invoice"></i> Ver notas</a>
+        <?php if ($info_caminhao['caminhao']['status'] === 'aberto' && empty($info_caminhao['caminhao']['placa'])): ?>
+        <a href="upload_xml.php?caminhao_id=<?php echo (int)$cid; ?>" class="btn btn-sm btn-outline-primary" title="Esqueceu uma nota? Adicione outro XML a este caminhão">
+            <i class="fas fa-plus"></i> Adicionar Nota
+        </a>
+        <?php if ($info_caminhao['todas_completas']): ?>
+        <span class="badge selo-preenchido" title="Todas as notas estão com a bipagem completa">
+            <i class="fas fa-circle-check"></i> Tudo preenchido
+        </span>
+        <?php else: ?>
+        <a <?php echo dash_href_fila($motivos_fila, (int)$cid, 'preencher_caminhao.php?id=' . (int)$cid); ?> class="btn btn-sm btn-outline-success" title="Vincula automaticamente as bipagens mais recentes a todas as notas">
+            <i class="fas fa-wand-magic-sparkles"></i> Preencher Todos
+        </a>
+        <?php endif; ?>
+        <?php if ($info_caminhao['todas_completas']): ?>
+        <a href="confirmar_caminhao.php?id=<?php echo (int)$cid; ?>" class="btn btn-sm btn-primary">
+            <i class="fas fa-clipboard-check"></i> Confirmar Dados do Caminhão
+        </a>
+        <?php else: ?>
+        <span class="d-inline-block" title="Complete a bipagem de todas as notas para confirmar o caminhão">
+            <button type="button" class="btn btn-sm btn-primary" disabled>
+                <i class="fas fa-clipboard-check"></i> Confirmar Dados do Caminhão
+            </button>
+        </span>
+        <?php endif; ?>
+        <?php elseif ($info_caminhao['caminhao']['status'] === 'pronto'): ?>
+        <a href="confirmar_caminhao.php?id=<?php echo (int)$cid; ?>" class="btn btn-sm btn-success">
+            <i class="fas fa-flag-checkered"></i> Finalizar Caminhão
+        </a>
+        <?php elseif ($info_caminhao['caminhao']['status'] === 'completo' && usuario_e_admin()): ?>
+        <a href="confirmar_caminhao.php?id=<?php echo (int)$cid; ?>" class="btn btn-sm btn-outline-dark" title="Editar Dados (lote já finalizado - admin)">
+            <i class="fas fa-user-shield"></i> Editar Dados (Admin)
+        </a>
+        <?php endif; ?>
+        <?php
+        // Assinatura única por caminhão: uma assinatura do motorista (e uma do
+        // líder) vale para todas as notas - ver assinar_caminhao() em auth.php.
+        $status_notas_cam = array_unique(array_column($info_caminhao['lotes'], 'status'));
+        ?>
+        <?php if ($status_notas_cam === ['aguardando_assinatura']): ?>
+        <a href="assinar_lote.php?id=<?php echo (int)$primeiro_lote_id; ?>" class="btn btn-sm btn-warning" title="Uma única assinatura vale para todas as notas do caminhão">
+            <i class="fas fa-signature"></i> Coletar Assinatura (caminhão)
+        </a>
+        <?php elseif ($status_notas_cam === ['assinado']): ?>
+        <a href="assinar_lote_lider.php?id=<?php echo (int)$primeiro_lote_id; ?>" class="btn btn-sm btn-dark" title="Uma única assinatura finaliza todas as notas do caminhão">
+            <i class="fas fa-user-check"></i> Assinatura do Líder (caminhão)
+        </a>
+        <?php endif; ?>
+<?php
+}
 ?>
 <!DOCTYPE html>
 <html lang="pt-BR">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Dashboard de Lotes - Sistema de Validação de Expedição YAB</title>
+    <title>Carregamentos - Sistema de Validação de Expedição YAB</title>
     <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.1.3/dist/css/bootstrap.min.css" rel="stylesheet">
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css">
     <style>
@@ -428,27 +342,137 @@ $total_bipagens_livres = (int)$conn->query("SELECT COUNT(*) FROM validacoes WHER
         .lote-table tbody tr td:first-child {
             border-left: 4px solid #6c757d;
         }
-        .lote-table tbody tr.status-aguardando_assinatura td:first-child {
-            border-left-color: #3498db;
+        /* (O degradê das notas é relativo à 1ª célula, que é estreita; o do cabeçalho
+           cobre a linha toda, por isso a porcentagem menor.)
+        Cor da linha à esquerda = situação do carregamento: cinza esperando,
+           azul em andamento (gradiente, mais abaixo), verde finalizado. Linhas de
+           lote sem caminhão: verde só se o lote está finalizado. */
+        .lote-table tbody tr.barra-esperando td:first-child {
+            border-left: 7px solid #adb5bd;
         }
-        .lote-table tbody tr.status-assinado td:first-child {
-            border-left-color: #27ae60;
+        .lote-table tbody tr.barra-finalizado td:first-child {
+            border-left: 7px solid #198754;
+            background-image: linear-gradient(90deg, rgba(25, 135, 84, .09), rgba(25, 135, 84, 0) 65%);
         }
+        .lote-table tbody tr.caminhao-header td:first-child {
+            border-left-width: 10px;
+        }
+        /* Cabeçalho do carregamento finalizado: verde claro liso, sem degradê. */
+        .lote-table tbody tr.caminhao-header.barra-finalizado td {
+            background-color: #d4edda;
+        }
+        .lote-table tbody tr.caminhao-header.barra-finalizado td:first-child {
+            border-left: 10px solid #198754;
+            background-image: none;
+        }
+        /* Linha divisória entre carregamentos finalizados: cada cabeçalho fechado ganha
+           uma linha grossa no topo, separando um carregamento do anterior. Não aparece no
+           primeiro (logo abaixo do título) nem logo depois da faixa "Finalizados". */
+        .lote-table tbody tr.caminhao-header.barra-finalizado:not(:first-child) > td {
+            border-top: 4px solid #198754;
+        }
+        .lote-table tbody tr.separador-grupo + tr.caminhao-header.barra-finalizado > td {
+            border-top: none;
+        }
+        .lote-table tbody tr.separador-grupo td {
+            background-color: #2c3e50;
+            color: #fff;
+            font-size: .75rem;
+            font-weight: 700;
+            letter-spacing: .08em;
+            text-transform: uppercase;
+            padding: .35rem .75rem;
+            border: none;
+            border-left: none;
+        }
+        .caminhao-header td {
+            background-color: #eef2f5;
+            font-weight: bold;
+        }
+        .caminhao-header.caminhao-completo td {
+            background-color: #d4edda;
+        }
+        .caminhao-header.caminhao-preenchido td {
+            background-color: #d9effa;
+        }
+        /* Carregamento em andamento (o que está sendo bipado, ainda não finalizado): barra
+           azul em gradiente à esquerda e um brilho que esmaece pela linha. */
+        .lote-table tbody tr.cam-andamento td:first-child {
+            border-left: 7px solid #0d6efd;
+            border-image: linear-gradient(to bottom, #a5d0ff, #5b9dff 55%, #2a63c7) 1;
+            background-image: linear-gradient(90deg, rgba(13, 110, 253, .09), rgba(13, 110, 253, 0) 65%);
+        }
+        /* Cabeçalho do carregamento em andamento: azul claro liso, sem degradê. */
+        .lote-table tbody tr.caminhao-header.cam-andamento td {
+            background-color: #d6ebfa;
+        }
+        .lote-table tbody tr.caminhao-header.cam-andamento td:first-child {
+            border-left: 10px solid #0d6efd;
+            border-image: none;
+            background-image: none;
+        }
+        /* Botão de abrir a cancela em destaque. */
+        .btn-abrir-destaque {
+            font-weight: 700;
+            font-size: 1rem;
+            padding: .35rem 1.1rem;
+            box-shadow: 0 0 0 0 rgba(25, 135, 84, .7);
+            animation: pulso-abrir 1.6s infinite;
+        }
+        @keyframes pulso-abrir {
+            70% { box-shadow: 0 0 0 10px rgba(25, 135, 84, 0); }
+            100% { box-shadow: 0 0 0 0 rgba(25, 135, 84, 0); }
+        }
+        .selo-preenchido {
+            background-color: #8fd0f0;
+            color: #0b4a6b;
+            font-size: .8rem;
+        }
+        .lote-subrow td:first-child {
+            padding-left: 2rem;
+        }
+        tr.cam-filho { display: none; }
+        tr.cam-filho.cam-aberto { display: table-row; }
+        .titulo-cam-toggle { cursor: pointer; }
+        /* Card do carregamento em andamento (o que segura a fila da cancela). */
+        .card.destaque-andamento { border: 2px solid #0d6efd; box-shadow: 0 4px 18px rgba(13, 110, 253, .25); overflow: hidden; }
+        .destaque-topo { background: linear-gradient(90deg, #0d6efd, #3d8bfd); color: #fff; padding: .6rem 1rem; gap: .5rem; }
+        .destaque-pulso { display: inline-block; width: 10px; height: 10px; border-radius: 50%; background: #fff; margin-right: .5rem; animation: destaque-pulso 1.4s infinite; }
+        @keyframes destaque-pulso { 0% { box-shadow: 0 0 0 0 rgba(255,255,255,.8); } 70% { box-shadow: 0 0 0 9px rgba(255,255,255,0); } 100% { box-shadow: 0 0 0 0 rgba(255,255,255,0); } }
+        .destaque-notas { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: .75rem; }
+        .destaque-nota { border: 1px solid #dee2e6; border-left: 4px solid #0d6efd; border-radius: 8px; padding: .6rem .75rem; background: #fff; }
+        .destaque-nota { display: block; color: inherit; text-decoration: none; transition: box-shadow .15s, transform .15s; }
+        .destaque-nota:hover { color: inherit; box-shadow: 0 3px 10px rgba(13,110,253,.25); transform: translateY(-1px); }
+        .destaque-nota.ok { border-left-color: #198754; background: #f4fbf6; }
+        .pn-chip { font-weight: 500; font-size: .78rem; }
+        /* Cabeçalho do carregamento em 2 linhas fixas: título/situação em cima, botões embaixo. */
+        .cam-linha-titulo { display: flex; flex-wrap: wrap; align-items: center; gap: .25rem .5rem; }
+        .cam-linha-botoes { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; margin-top: .5rem; padding-left: 2.2rem; }
+        .cam-linha-botoes .btn-abrir-destaque { font-size: .875rem; padding: .25rem .6rem; }
+        /* Notas (2º nível) e part numbers (3º nível) do carregamento expandido. */
+        .lote-table tbody tr.nota-row td { background-color: #fff; font-weight: 500; padding-left: 2.5rem; border-left: 4px solid #adb5bd; }
+        .lote-table tbody tr.pn-row td { background-color: #fafbfc; font-size: .85rem; padding-left: 5.5rem; border-left: 4px solid #dee2e6; }
+        .btn-toggle-cam { padding: 0 .4rem; margin-right: .5rem; line-height: 1.6; }
+        .btn-toggle-cam i { transition: transform .15s; }
+        .btn-toggle-cam[aria-expanded="true"] i { transform: rotate(90deg); }
     </style>
 </head>
 <body>
     <div class="header">
         <div class="container d-flex justify-content-between align-items-center">
             <div>
-                <h1 class="h3 mb-0"><i class="fas fa-chart-bar"></i> Dashboard de Lotes</h1>
+                <h1 class="h3 mb-0"><i class="fas fa-truck"></i> Dashboard de Carregamentos</h1>
                 <div style="color:#bdc3c7;">Logado como: <?php echo htmlspecialchars(usuario_logado()); ?></div>
             </div>
             <div>
-                <a href="lotes.php" class="btn btn-outline-light me-2"><i class="fas fa-boxes"></i> Criar Lote</a>
+                <a href="upload_xml.php" class="btn btn-outline-light me-2"><i class="fas fa-boxes"></i> Criar Lote</a>
+                <a href="montar_carga.php" class="btn btn-outline-light me-2"><i class="fas fa-truck-ramp-box"></i> Montar Carga</a>
+                <a href="notas.php" class="btn btn-outline-light me-2"><i class="fas fa-file-invoice"></i> Notas</a>
                 <a href="leituras.php" class="btn btn-outline-light me-2"><i class="fas fa-list-check"></i> Leituras</a>
                 <a href="partnumbers_duplos.php" class="btn btn-outline-light me-2"><i class="fas fa-copy"></i> Etiqueta Dupla</a>
                 <?php if (usuario_e_admin()): ?>
                 <a href="clientes_partnumbers.php" class="btn btn-outline-light me-2"><i class="fas fa-tags"></i> Cliente / Part Number</a>
+                <a href="linha_do_tempo.php" class="btn btn-outline-light me-2"><i class="fas fa-timeline"></i> Linha do Tempo</a>
                 <?php endif; ?>
                 <a href="Expedicao.php" class="btn btn-outline-light me-2"><i class="fas fa-arrow-left"></i> Voltar</a>
                 <a href="logout.php" class="btn btn-outline-light"><i class="fas fa-sign-out-alt"></i> Sair</a>
@@ -480,340 +504,313 @@ $total_bipagens_livres = (int)$conn->query("SELECT COUNT(*) FROM validacoes WHER
             </div>
         </div>
 
-        <div class="d-flex justify-content-end mb-3">
-            <a href="dashboard.php?exportar=1<?php
-                echo $busca !== '' ? '&busca=' . urlencode($busca) : '';
-                echo $data_de !== '' ? '&data_de=' . urlencode($data_de) : '';
-                echo $data_ate !== '' ? '&data_ate=' . urlencode($data_ate) : '';
-                echo $cliente_filtro !== '' ? '&cliente=' . urlencode($cliente_filtro) : '';
-            ?>" class="btn btn-success btn-sm">
-                <i class="fas fa-file-excel"></i> Exportar Assinados (Excel)
-            </a>
-        </div>
-
         <div class="card mb-3 filtro-card">
-            <div class="card-header filtro-toggle" role="button" data-bs-toggle="collapse" data-bs-target="#filtrosDashboard" aria-expanded="<?php echo $tem_filtro_ativo ? 'true' : 'false'; ?>" aria-controls="filtrosDashboard">
-                <span><i class="fas fa-filter"></i> Filtros
-                    <?php if ($tem_filtro_ativo): ?>
-                    <span class="badge bg-primary ms-1">ativos</span>
-                    <?php endif; ?>
-                </span>
-                <i class="fas fa-chevron-down filtro-toggle-icon"></i>
-            </div>
-            <div class="collapse<?php echo $tem_filtro_ativo ? ' show' : ''; ?>" id="filtrosDashboard">
             <div class="card-body">
                 <form method="GET" class="row g-2 align-items-end">
-                    <div class="col-md-4 col-lg-3">
+                    <div class="col-12 col-lg-5">
                         <label class="form-label small fw-bold mb-1">Buscar</label>
-                        <input type="text" name="busca" class="form-control form-control-sm"
-                               placeholder="Lote, placa, motorista ou nota"
-                               value="<?php echo htmlspecialchars($busca); ?>">
+                        <div class="input-group input-group-sm">
+                            <span class="input-group-text"><i class="fas fa-search"></i></span>
+                            <input type="search" name="busca" class="form-control"
+                                   placeholder="Carregamento, nota, lote, placa, motorista, part number ou RAN"
+                                   value="<?php echo htmlspecialchars($busca); ?>">
+                        </div>
                     </div>
-                    <div class="col-md-2 col-lg-2">
-                        <label class="form-label small fw-bold mb-1">Status</label>
+                    <div class="col-6 col-lg-2">
+                        <label class="form-label small fw-bold mb-1">Situação</label>
                         <select name="status" class="form-select form-select-sm">
-                            <option value="" <?php echo $status_filtro === '' ? 'selected' : ''; ?>>Todos</option>
-                            <option value="criado" <?php echo $status_filtro === 'criado' ? 'selected' : ''; ?>>Criado</option>
-                            <option value="aguardando_assinatura" <?php echo $status_filtro === 'aguardando_assinatura' ? 'selected' : ''; ?>>Aguardando Assinatura</option>
-                            <option value="assinado" <?php echo $status_filtro === 'assinado' ? 'selected' : ''; ?>>Assinado</option>
+                            <option value="" <?php echo $status_filtro === '' ? 'selected' : ''; ?>>Todas</option>
+                            <option value="aberto" <?php echo $status_filtro === 'aberto' ? 'selected' : ''; ?>>Em andamento</option>
+                            <option value="pronto" <?php echo $status_filtro === 'pronto' ? 'selected' : ''; ?>>Pronto para Finalizar</option>
+                            <option value="completo" <?php echo $status_filtro === 'completo' ? 'selected' : ''; ?>>Completo — Liberado</option>
                         </select>
                     </div>
-                    <div class="col-md-2 col-lg-2">
+                    <div class="col-6 col-lg-2">
                         <label class="form-label small fw-bold mb-1">Cliente</label>
                         <select name="cliente" class="form-select form-select-sm">
-                            <option value="" <?php echo $cliente_filtro === '' ? 'selected' : ''; ?>>Todos</option>
-                            <?php foreach ($clientes_disponiveis as $c): ?>
-                            <option value="<?php echo htmlspecialchars($c); ?>" <?php echo $cliente_filtro === $c ? 'selected' : ''; ?>><?php echo htmlspecialchars($c); ?></option>
+                            <option value="">Todos</option>
+                            <?php foreach ($clientes_opcoes as $cli): ?>
+                            <option value="<?php echo htmlspecialchars($cli); ?>" <?php echo $cliente_filtro === $cli ? 'selected' : ''; ?>><?php echo htmlspecialchars($cli); ?></option>
                             <?php endforeach; ?>
-                            <option value="<?php echo DASH_CLIENTE_MISTO; ?>" <?php echo $cliente_filtro === DASH_CLIENTE_MISTO ? 'selected' : ''; ?>>⚠ Misto (mais de um)</option>
-                            <option value="<?php echo DASH_CLIENTE_SEM; ?>" <?php echo $cliente_filtro === DASH_CLIENTE_SEM ? 'selected' : ''; ?>>Sem identificação</option>
                         </select>
                     </div>
-                    <div class="col-md-2 col-lg-2">
-                        <label class="form-label small fw-bold mb-1">Expedição de</label>
-                        <input type="date" name="data_de" class="form-control form-control-sm" value="<?php echo htmlspecialchars($data_de); ?>">
+                    <div class="col-6 col-lg-3">
+                        <label class="form-label small fw-bold mb-1">QR da cancela</label>
+                        <select name="qr" class="form-select form-select-sm">
+                            <option value="" <?php echo $qr_filtro === '' ? 'selected' : ''; ?>>Qualquer</option>
+                            <option value="fechar_pendente" <?php echo $qr_filtro === 'fechar_pendente' ? 'selected' : ''; ?>>QR de fechar pendente</option>
+                            <option value="finalizado" <?php echo $qr_filtro === 'finalizado' ? 'selected' : ''; ?>>Já encerrados</option>
+                        </select>
                     </div>
-                    <div class="col-md-2 col-lg-2">
-                        <label class="form-label small fw-bold mb-1">até</label>
-                        <input type="date" name="data_ate" class="form-control form-control-sm" value="<?php echo htmlspecialchars($data_ate); ?>">
+                    <div class="col-6 col-lg-2">
+                        <label class="form-label small fw-bold mb-1">Criado de</label>
+                        <input type="date" name="de" class="form-control form-control-sm" value="<?php echo htmlspecialchars($data_de); ?>">
                     </div>
-                    <div class="col-md-2 col-lg-2 d-flex gap-2">
+                    <div class="col-6 col-lg-2">
+                        <label class="form-label small fw-bold mb-1">Até</label>
+                        <input type="date" name="ate" class="form-control form-control-sm" value="<?php echo htmlspecialchars($data_ate); ?>">
+                    </div>
+                    <div class="col-12 col-lg-3">
+                        <label class="form-label small fw-bold mb-1">Ordenar</label>
+                        <select name="ordem" class="form-select form-select-sm">
+                            <option value="" <?php echo $ordem_filtro === '' ? 'selected' : ''; ?>>Padrão (em andamento primeiro)</option>
+                            <option value="recentes" <?php echo $ordem_filtro === 'recentes' ? 'selected' : ''; ?>>Mais recentes</option>
+                            <option value="antigos" <?php echo $ordem_filtro === 'antigos' ? 'selected' : ''; ?>>Mais antigos</option>
+                        </select>
+                    </div>
+                    <div class="col-12 col-lg-3 d-flex gap-2">
                         <button type="submit" class="btn btn-primary btn-sm flex-fill"><i class="fas fa-search"></i> Filtrar</button>
-                        <a href="dashboard.php" class="btn btn-outline-secondary btn-sm flex-fill">Limpar</a>
+                        <a href="dashboard.php" class="btn btn-outline-secondary btn-sm flex-fill"><i class="fas fa-eraser"></i> Limpar</a>
                     </div>
                 </form>
-            </div>
+                <?php if ($filtros_ativos):
+                    $chips = [];
+                    $mk = function ($chave, $rotulo) {
+                        $q = $_GET; unset($q[$chave], $q['pagina']);
+                        return '<a class="badge rounded-pill text-bg-primary text-decoration-none" href="?' . htmlspecialchars(http_build_query($q)) . '" title="Remover este filtro">'
+                            . htmlspecialchars($rotulo) . ' <i class="fas fa-xmark"></i></a>';
+                    };
+                    $nomes_status = ['aberto' => 'Em andamento', 'pronto' => 'Pronto para Finalizar', 'completo' => 'Completo'];
+                    if ($busca !== '') { $chips[] = $mk('busca', 'Busca: ' . $busca); }
+                    if ($status_filtro !== '') { $chips[] = $mk('status', 'Situação: ' . $nomes_status[$status_filtro]); }
+                    if ($cliente_filtro !== '') { $chips[] = $mk('cliente', 'Cliente: ' . $cliente_filtro); }
+                    if ($qr_filtro !== '') { $chips[] = $mk('qr', $qr_filtro === 'finalizado' ? 'QR: encerrados' : 'QR de fechar pendente'); }
+                    if ($data_de !== '') { $chips[] = $mk('de', 'De ' . date('d/m/Y', strtotime($data_de))); }
+                    if ($data_ate !== '') { $chips[] = $mk('ate', 'Até ' . date('d/m/Y', strtotime($data_ate))); }
+                    if ($ordem_filtro !== '') { $chips[] = $mk('ordem', 'Ordem: ' . ($ordem_filtro === 'recentes' ? 'mais recentes' : 'mais antigos')); }
+                ?>
+                <div class="d-flex flex-wrap gap-2 align-items-center mt-3 small">
+                    <span class="text-muted">Filtros ativos:</span>
+                    <?php echo implode(' ', $chips); ?>
+                </div>
+                <?php endif; ?>
             </div>
         </div>
 
-        <?php if ($total_lotes_geral === 0): ?>
+        <?php if ($total_cams_geral === 0): ?>
         <div class="alert alert-light text-center py-5">
-            <i class="fas fa-boxes fa-4x text-muted mb-3"></i>
-            <h4 class="text-muted">Nenhum lote criado ainda</h4>
-            <p class="text-muted">Acesse "Criar Lote" para agrupar as bipagens livres.</p>
+            <i class="fas fa-truck fa-4x text-muted mb-3"></i>
+            <h4 class="text-muted">Nenhum carregamento ainda</h4>
+            <p class="text-muted">Use "Montar Carga" ou importe um XML em "Criar Lote".</p>
         </div>
-        <?php elseif ($total_lotes === 0): ?>
+        <?php elseif ($total_cams === 0): ?>
         <div class="alert alert-light text-center py-5">
             <i class="fas fa-filter-circle-xmark fa-3x text-muted mb-3"></i>
-            <h5 class="text-muted">Nenhum lote encontrado para esse filtro</h5>
+            <h5 class="text-muted">Nenhum carregamento encontrado para esse filtro</h5>
             <a href="dashboard.php" class="btn btn-sm btn-outline-secondary mt-2">Limpar filtros</a>
         </div>
         <?php else: ?>
 
-        <div class="d-flex justify-content-between align-items-center">
-            <div class="text-muted small">Página <?php echo $pg['pagina_atual']; ?> de <?php echo $pg['total_paginas']; ?> (<?php echo $total_lotes; ?> lote(s) encontrado(s))</div>
-        </div>
+        <div class="text-muted small">Página <?php echo $pg['pagina_atual']; ?> de <?php echo $pg['total_paginas']; ?> (<?php echo $total_cams; ?> carregamento(s) encontrado(s))</div>
         <?php paginacao_html($pg['pagina_atual'], $pg['total_paginas'], $pg['tamanho_pagina'], $opcoes_tamanho_pagina); ?>
 
+        <?php if ($destaque_id !== null && !empty($caminhoes_info[$destaque_id]['caminhao'])):
+            $dinfo = $caminhoes_info[$destaque_id];
+            $dcam = $dinfo['caminhao'];
+            list($drotulo, $dclasse) = rotulo_status_caminhao($dcam['status']);
+            $etapas = ['EM_ANDAMENTO' => 'Terminar a bipagem de todas as notas', 'ABRIR' => 'Gerar o QR de ABRIR a cancela', 'FECHAR' => 'Gerar o QR de FECHAR a cancela'];
+            $dnotas = [];
+            $d_esp = 0; $d_bip = 0;
+            foreach ($dinfo['lotes'] as $dl) {
+                $prog = progresso_itens_esperados_lote($dl['id']);
+                $e = array_sum(array_column($prog, 'esperado'));
+                $b = array_sum(array_column($prog, 'bipado'));
+                $d_esp += $e; $d_bip += $b;
+                $dnotas[] = ['lote' => $dl, 'prog' => $prog, 'esp' => $e, 'bip' => $b];
+            }
+            $d_pct = $d_esp > 0 ? (int)round(100 * $d_bip / $d_esp) : 0;
+            $d_notas_ok = count(array_filter($dnotas, function ($n) { return $n['esp'] > 0 && $n['bip'] >= $n['esp']; }));
+        ?>
+        <div class="card destaque-andamento mb-4">
+            <div class="destaque-topo d-flex flex-wrap justify-content-between align-items-center">
+                <div>
+                    <span class="destaque-pulso"></span>
+                    <strong class="text-uppercase">Em andamento</strong>
+                </div>
+                <div class="small"><i class="fas fa-forward-step"></i> Próximo passo: <strong><?php echo htmlspecialchars($etapas[$destaque_pend['qr']] ?? ''); ?></strong></div>
+            </div>
+            <div class="card-body">
+                <div class="d-flex flex-wrap align-items-center gap-2 mb-1">
+                    <span class="h5 mb-0"><i class="fas fa-truck"></i> Carregamento #<?php echo (int)$destaque_id; ?></span>
+                    <?php if (!empty($dcam['cliente'])): ?><span class="badge bg-dark"><?php echo htmlspecialchars($dcam['cliente']); ?></span><?php endif; ?>
+                    <span class="badge <?php echo $dclasse; ?>"><?php echo htmlspecialchars($drotulo); ?></span>
+                    <?php if (!empty($dcam['placa'])): ?>
+                    <span class="text-muted"><?php echo htmlspecialchars($dcam['placa']); ?> · <?php echo htmlspecialchars($dcam['motorista']); ?> · <?php echo htmlspecialchars($dcam['data_expedicao']); ?></span>
+                    <?php endif; ?>
+                </div>
+                <div class="text-muted small mb-3">
+                    Criado em <?php echo htmlspecialchars($dcam['criado_em']); ?> por <?php echo htmlspecialchars($dcam['usuario']); ?>
+                    · <?php echo $d_notas_ok; ?>/<?php echo count($dnotas); ?> nota(s) com bipagem completa
+                    · <?php echo $dinfo['notas_finalizadas']; ?>/<?php echo $dinfo['total_notas']; ?> finalizada(s)
+                </div>
+
+                <div class="d-flex justify-content-between small fw-bold mb-1">
+                    <span>Bipagens do carregamento</span><span><?php echo $d_bip; ?>/<?php echo $d_esp; ?> (<?php echo $d_pct; ?>%)</span>
+                </div>
+                <div class="progress mb-3" style="height: 14px;">
+                    <div class="progress-bar <?php echo $d_pct >= 100 ? 'bg-success' : 'bg-primary progress-bar-striped progress-bar-animated'; ?>" style="width: <?php echo $d_pct; ?>%"></div>
+                </div>
+
+                <div class="destaque-notas">
+                    <?php foreach ($dnotas as $dn):
+                        $n_ok = $dn['esp'] > 0 && $dn['bip'] >= $dn['esp'];
+                        $n_pct = $dn['esp'] > 0 ? (int)round(100 * $dn['bip'] / $dn['esp']) : 0;
+                    ?>
+                    <a href="notas_busca.php?id=<?php echo (int)$dn['lote']['id']; ?>" class="destaque-nota <?php echo $n_ok ? 'ok' : ''; ?>" title="Abrir os detalhes desta nota">
+                        <div class="d-flex flex-wrap justify-content-between align-items-center gap-2">
+                            <span>
+                                <i class="fas <?php echo $n_ok ? 'fa-circle-check text-success' : 'fa-file-invoice text-muted'; ?>"></i>
+                                <strong>Nota <?php echo htmlspecialchars($dn['lote']['numero_nota'] ?: '(sem número)'); ?></strong>
+                            </span>
+                            <span class="small text-muted"><?php echo (int)$dn['bip']; ?>/<?php echo (int)$dn['esp']; ?> bipagens</span>
+                        </div>
+                        <div class="progress my-1" style="height: 6px;">
+                            <div class="progress-bar <?php echo $n_ok ? 'bg-success' : 'bg-primary'; ?>" style="width: <?php echo $n_pct; ?>%"></div>
+                        </div>
+                        <div class="d-flex flex-wrap gap-2 mt-1">
+                            <?php foreach ($dn['prog'] as $pi): ?>
+                            <span class="badge <?php echo $pi['completo'] ? 'bg-success' : 'bg-light text-dark border'; ?> pn-chip">
+                                <?php echo htmlspecialchars($pi['part_number']); ?>
+                                <span class="opacity-75"><?php echo (int)$pi['bipado']; ?>/<?php echo (int)$pi['esperado']; ?></span>
+                            </span>
+                            <?php endforeach; ?>
+                        </div>
+                    </a>
+                    <?php endforeach; ?>
+                </div>
+
+                <div class="cam-linha-botoes ps-0 mt-3">
+                    <?php dash_botoes_caminhao((int)$destaque_id, $dinfo, $motivos_fila); ?>
+                </div>
+            </div>
+        </div>
+        <?php endif; ?>
+
         <div class="table-responsive">
-            <table class="table table-hover align-middle bg-white lote-table">
-                <thead>
-                    <tr>
-                        <th>Lote</th>
-                        <th>Status</th>
-                        <th>Cliente</th>
-                        <th>Criado em</th>
-                        <th>Placa</th>
-                        <th>Motorista</th>
-                        <th>Nota</th>
-                        <th>Volume</th>
-                        <th>Expedição</th>
-                        <th class="text-center">Bipagens</th>
-                        <th class="text-end">Ações</th>
-                    </tr>
-                </thead>
+            <table class="table align-middle bg-white lote-table">
                 <tbody>
-                    <?php foreach ($lotes as $lote): ?>
-                    <?php list($rotulo_status, $classe_status) = rotulo_status_lote($lote['status']); ?>
-                    <tr class="linha-lote status-<?php echo htmlspecialchars($lote['status']); ?>">
-                        <td><span class="lote-nome"><i class="fas fa-box"></i> <?php echo htmlspecialchars($lote['nome']); ?></span></td>
-                        <td><span class="badge <?php echo $classe_status; ?>"><?php echo $rotulo_status; ?></span></td>
-                        <td><?php echo dashboard_badges_cliente($clientes_por_lote[$lote['nome']] ?? []); ?></td>
+                    <?php foreach ($caminhoes_da_pagina as $cid):
+                        $info_caminhao = $caminhoes_info[$cid];
+                        if (!$info_caminhao['caminhao'] || $cid === $destaque_id) { continue; } // o destaque aparece no card acima
+                        $primeiro_lote_id = $info_caminhao['lotes'][0]['id'] ?? 0;
+                        list($rotulo_status_cam, $classe_status_cam) = rotulo_status_caminhao($info_caminhao['caminhao']['status']);
+                        $eh_completo_cam = $info_caminhao['caminhao']['status'] === 'completo';
+                        if ($eh_completo_cam) {
+                            $classe_barra = ' barra-finalizado';
+                        } elseif ($bipagens_por_caminhao[$cid] > 0) {
+                            $classe_barra = ' cam-andamento';
+                        } else {
+                            $classe_barra = ' barra-esperando';
+                        }
+                        $grupo_linha = $classe_barra === ' barra-finalizado' ? 'finalizados' : 'andamento';
+                        if (!isset($grupo_linha_anterior) || $grupo_linha_anterior !== $grupo_linha):
+                    ?>
+                    <tr class="separador-grupo">
                         <td>
-                            <small><?php echo htmlspecialchars($lote['criado_em']); ?><br>
-                            <span class="text-muted">por <?php echo htmlspecialchars($lote['usuario']); ?></span></small>
-                        </td>
-                        <td><?php echo $lote['placa'] !== null ? htmlspecialchars($lote['placa']) : '<span class="text-muted">-</span>'; ?></td>
-                        <td><?php echo $lote['motorista'] !== null ? htmlspecialchars($lote['motorista']) : '<span class="text-muted">-</span>'; ?></td>
-                        <td><?php echo $lote['numero_nota'] !== null ? htmlspecialchars($lote['numero_nota']) : '<span class="text-muted">-</span>'; ?></td>
-                        <td><?php echo $lote['volume'] !== null ? htmlspecialchars($lote['volume']) : '<span class="text-muted">-</span>'; ?></td>
-                        <td><?php echo $lote['data_expedicao'] !== null ? htmlspecialchars($lote['data_expedicao']) : '<span class="text-muted">-</span>'; ?></td>
-                        <td class="text-center"><span class="badge bg-light text-dark border"><?php echo (int)$lote['total']; ?></span></td>
-                        <td class="text-end text-nowrap">
-                            <?php if ($lote['status'] === 'criado'): ?>
-                            <a href="confirmar_lote.php?id=<?php echo $lote['id']; ?>" class="btn btn-sm btn-primary" title="Confirmar Dados">
-                                <i class="fas fa-clipboard-check"></i>
-                            </a>
-                            <?php elseif ($lote['status'] === 'aguardando_assinatura'): ?>
-                            <a href="confirmar_lote.php?id=<?php echo $lote['id']; ?>" class="btn btn-sm btn-outline-primary" title="Editar Dados">
-                                <i class="fas fa-pen"></i>
-                            </a>
-                            <a href="assinar_lote.php?id=<?php echo $lote['id']; ?>" class="btn btn-sm btn-warning" title="Coletar Assinatura">
-                                <i class="fas fa-signature"></i>
-                            </a>
-                            <?php elseif ($lote['status'] === 'assinado' && usuario_e_admin()): ?>
-                            <a href="confirmar_lote.php?id=<?php echo $lote['id']; ?>" class="btn btn-sm btn-outline-dark" title="Editar Dados (lote já assinado - admin)">
-                                <i class="fas fa-user-shield"></i>
-                            </a>
-                            <?php endif; ?>
-                            <button class="btn btn-sm btn-outline-primary" data-bs-toggle="modal" data-bs-target="#modalLote<?php echo $lote['id']; ?>" title="Ver Detalhes">
-                                <i class="fas fa-eye"></i>
-                            </button>
-                            <?php
-                            // Exclusão só para lotes não concluídos (não assinados) - o admin
-                            // pode excluir qualquer um, os demais só os que eles mesmos criaram.
-                            $pode_excluir = $lote['status'] !== 'assinado' && (usuario_e_admin() || $lote['usuario'] === usuario_logado());
-                            if ($pode_excluir):
-                            ?>
-                            <button type="button" class="btn btn-sm btn-outline-danger" title="Excluir Lote"
-                                    data-bs-toggle="modal" data-bs-target="#modalExcluirLote"
-                                    data-lote-id="<?php echo $lote['id']; ?>" data-lote-nome="<?php echo htmlspecialchars($lote['nome'], ENT_QUOTES); ?>">
-                                <i class="fas fa-trash"></i>
-                            </button>
+                            <?php if ($grupo_linha === 'finalizados'): ?>
+                            <i class="fas fa-flag-checkered"></i> Finalizados
+                            <?php else: ?>
+                            <i class="fas fa-truck-ramp-box"></i> Em andamento / aguardando
                             <?php endif; ?>
                         </td>
                     </tr>
+                    <?php endif; $grupo_linha_anterior = $grupo_linha;
+                        // Quando cada QR foi gerado pela 1ª vez (vazio = ainda não gerado).
+                        $stmt_qr_gerado = $conn->prepare("SELECT acao, MIN(gerado_em) FROM caminhao_qr_logs WHERE caminhao_id = ? AND acao IN ('ABRIR', 'FECHAR') GROUP BY acao");
+                        $stmt_qr_gerado->execute([$cid]);
+                        $qr_gerado_cam = $stmt_qr_gerado->fetchAll(PDO::FETCH_KEY_PAIR);
+                    ?>
+                    <tr class="caminhao-header<?php echo $eh_completo_cam ? ' caminhao-completo' : ''; ?><?php echo $classe_barra; ?><?php echo (!$eh_completo_cam && $info_caminhao['caminhao']['status'] === 'aberto' && empty($info_caminhao['caminhao']['placa']) && $info_caminhao['todas_completas']) ? ' caminhao-preenchido' : ''; ?>">
+                        <td colspan="1">
+                            
+                            <?php if (usuario_e_admin()): ?>
+                            <?php /* Botões de admin ficam à parte (à direita), sempre liberados em qualquer estado;
+                                     os botões normais, ao lado do nome, seguem as mesmas regras do líder. */ ?>
+                            <span class="float-end border rounded px-2 py-1 bg-white" title="Atalhos de admin: liberados em qualquer estado do caminhão">
+                                <small class="text-muted fw-bold me-1"><i class="fas fa-user-shield"></i> Admin</small>
+                                <a href="qr_cancela.php?id=<?php echo (int)$cid; ?>&acao=ABRIR" class="btn btn-sm btn-outline-dark" title="Admin: ver/gerar QR de abrir<?php echo isset($qr_gerado_cam['ABRIR']) ? ' (já gerado em ' . htmlspecialchars($qr_gerado_cam['ABRIR']) . ')' : ' (ainda não gerado)'; ?>">
+                                    <i class="fas fa-qrcode"></i> Abrir<?php echo isset($qr_gerado_cam['ABRIR']) ? ' <i class="fas fa-check text-success"></i>' : ''; ?>
+                                </a>
+                                <a href="qr_cancela.php?id=<?php echo (int)$cid; ?>&acao=FECHAR" class="btn btn-sm btn-outline-danger" title="Admin: ver/gerar QR de fechar<?php echo isset($qr_gerado_cam['FECHAR']) ? ' (já gerado em ' . htmlspecialchars($qr_gerado_cam['FECHAR']) . ')' : ' (ainda não gerado)'; ?>">
+                                    <i class="fas fa-qrcode"></i> Fechar<?php echo isset($qr_gerado_cam['FECHAR']) ? ' <i class="fas fa-check text-success"></i>' : ''; ?>
+                                </a>
+                            </span>
+                            <?php endif; ?>
+                            <div class="cam-linha-titulo">
+                            <button type="button" class="btn btn-sm btn-outline-secondary btn-toggle-cam" data-alvo="cam-<?php echo (int)$cid; ?>" aria-expanded="false" title="Mostrar/ocultar as notas deste carregamento"><i class="fas fa-chevron-right"></i></button>
+                            <span class="titulo-cam-toggle" data-alvo="cam-<?php echo (int)$cid; ?>"><i class="fas fa-truck"></i> <?php echo htmlspecialchars(titulo_caminhao((int)$cid)); ?></span>
+                            <span class="badge <?php echo $classe_status_cam; ?> ms-1"><?php echo htmlspecialchars($rotulo_status_cam); ?></span>
+                            <span class="badge bg-light text-dark border ms-1">
+                                <?php echo $info_caminhao['notas_finalizadas']; ?>/<?php echo $info_caminhao['total_notas']; ?> nota(s) finalizadas
+                            </span>
+                            <?php if (!empty($info_caminhao['caminhao']['placa'])): ?>
+                            <span class="text-muted ms-2">
+                                <?php echo htmlspecialchars($info_caminhao['caminhao']['placa']); ?> ·
+                                <?php echo htmlspecialchars($info_caminhao['caminhao']['motorista']); ?> ·
+                                <?php echo htmlspecialchars($info_caminhao['caminhao']['data_expedicao']); ?>
+                            </span>
+                            <?php endif; ?>
+                            </div>
+                            <div class="cam-linha-botoes">
+                            <?php dash_botoes_caminhao((int)$cid, $info_caminhao, $motivos_fila); ?>
+                            </div>
+                        </td>
+                    </tr>
+                    <?php foreach ($info_caminhao['lotes'] as $lote_cam):
+                        $progresso_nota = progresso_itens_esperados_lote($lote_cam['id']);
+                        $pecas_esp = array_sum(array_column($progresso_nota, 'esperado'));
+                        $pecas_bip = array_sum(array_column($progresso_nota, 'bipado'));
+                        $nota_completa = !empty($progresso_nota) && $pecas_bip >= $pecas_esp;
+                        $rotulos_lote = ['criado' => ['Criada', 'bg-secondary'], 'aguardando_assinatura' => ['Aguardando assinatura', 'bg-warning text-dark'],
+                                         'assinado' => ['Assinada (motorista)', 'bg-info text-dark'], 'finalizado' => ['Finalizada', 'bg-success']];
+                        list($rot_lote, $cls_lote) = $rotulos_lote[$lote_cam['status']] ?? [$lote_cam['status'], 'bg-secondary'];
+                        $id_nota = 'nota-' . (int)$lote_cam['id'];
+                    ?>
+                    <tr class="cam-filho cam-<?php echo (int)$cid; ?> nota-row">
+                        <td>
+                            <button type="button" class="btn btn-sm btn-outline-secondary btn-toggle-cam" data-alvo="<?php echo $id_nota; ?>" aria-expanded="false" title="Mostrar/ocultar os part numbers desta nota"><i class="fas fa-chevron-right"></i></button>
+                            <span class="titulo-cam-toggle" data-alvo="<?php echo $id_nota; ?>">
+                                <i class="fas fa-file-invoice text-muted"></i>
+                                <strong>Nota <?php echo htmlspecialchars($lote_cam['numero_nota'] ?: '(sem número)'); ?></strong>
+                            </span>
+                            <span class="badge <?php echo $cls_lote; ?> ms-1"><?php echo htmlspecialchars($rot_lote); ?></span>
+                            <span class="badge <?php echo $nota_completa ? 'bg-success' : 'bg-light text-dark border'; ?> ms-1" title="Bipagens feitas / esperadas">
+                                <?php echo (int)$pecas_bip; ?>/<?php echo (int)$pecas_esp; ?> bipagens
+                            </span>
+                            <span class="text-muted small ms-2"><?php echo htmlspecialchars(implode(', ', array_column($progresso_nota, 'part_number'))); ?></span>
+                        </td>
+                    </tr>
+                    <?php foreach ($progresso_nota as $pn_item): ?>
+                    <tr class="cam-filho cam-<?php echo (int)$cid; ?> <?php echo $id_nota; ?> pn-row">
+                        <td>
+                            <span class="badge bg-dark"><?php echo htmlspecialchars($pn_item['part_number']); ?></span>
+                            <span class="ms-2 <?php echo $pn_item['completo'] ? 'text-success' : 'text-danger'; ?>">
+                                <i class="fas <?php echo $pn_item['completo'] ? 'fa-circle-check' : 'fa-circle-xmark'; ?>"></i>
+                                <?php echo (int)$pn_item['bipado']; ?>/<?php echo (int)$pn_item['esperado']; ?> bipada(s)
+                            </span>
+                        </td>
+                    </tr>
+                    <?php endforeach; ?>
+                    <?php endforeach; ?>
                     <?php endforeach; ?>
                 </tbody>
             </table>
         </div>
 
-        <?php foreach ($lotes as $lote): ?>
-        <?php list($rotulo_status, $classe_status) = rotulo_status_lote($lote['status']); ?>
-        <div class="modal fade" id="modalLote<?php echo $lote['id']; ?>" tabindex="-1">
-            <div class="modal-dialog modal-xl">
-                <div class="modal-content">
-                    <div class="modal-header">
-                        <h5 class="modal-title"><i class="fas fa-box"></i> Lote <?php echo htmlspecialchars($lote['nome']); ?>
-                            <span class="badge <?php echo $classe_status; ?>"><?php echo $rotulo_status; ?></span>
-                            <?php echo dashboard_badges_cliente($clientes_por_lote[$lote['nome']] ?? []); ?>
-                        </h5>
-                        <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
-                    </div>
-                    <div class="modal-body">
-
-                        <?php if ($lote['status'] !== 'criado'): ?>
-                        <div class="d-flex justify-content-between align-items-center mb-2">
-                            <dt class="text-uppercase text-muted mb-0" style="font-size:0.75rem;">Dados de Expedição</dt>
-                            <?php if ($lote['status'] === 'aguardando_assinatura'): ?>
-                            <a href="confirmar_lote.php?id=<?php echo $lote['id']; ?>" class="btn btn-sm btn-outline-primary">
-                                <i class="fas fa-pen"></i> Editar Dados
-                            </a>
-                            <?php endif; ?>
-                        </div>
-                        <div class="dados-expedicao row">
-                            <div class="col-md-2">
-                                <dt>Placa</dt>
-                                <dd><?php echo htmlspecialchars($lote['placa']); ?></dd>
-                            </div>
-                            <div class="col-md-3">
-                                <dt>Motorista</dt>
-                                <dd><?php echo htmlspecialchars($lote['motorista']); ?></dd>
-                            </div>
-                            <div class="col-md-2">
-                                <dt>Data de Expedição</dt>
-                                <dd><?php echo htmlspecialchars($lote['data_expedicao']); ?></dd>
-                            </div>
-                            <div class="col-md-2">
-                                <dt>Número da Nota</dt>
-                                <dd><?php echo $lote['numero_nota'] !== null ? htmlspecialchars($lote['numero_nota']) : '-'; ?></dd>
-                            </div>
-                            <div class="col-md-3">
-                                <dt>Volume</dt>
-                                <dd><?php echo htmlspecialchars($lote['volume']); ?></dd>
-                            </div>
-                        </div>
-                        <?php endif; ?>
-
-                        <div class="row mb-3">
-                            <?php if ($lote['status'] === 'assinado'): ?>
-                            <div class="col-md-4">
-                                <dt class="text-uppercase text-muted" style="font-size:0.75rem;">Assinatura de <?php echo htmlspecialchars($lote['assinatura_nome']); ?></dt>
-                                <img src="<?php echo htmlspecialchars($lote['assinatura_imagem']); ?>" class="assinatura-preview" alt="Assinatura do motorista">
-                            </div>
-                            <?php endif; ?>
-                            <div class="col-md-<?php echo $lote['status'] === 'assinado' ? '8' : '12'; ?>">
-                                <dt class="text-uppercase text-muted mb-2" style="font-size:0.75rem;">Linha do Tempo</dt>
-                                <ul class="linha-tempo">
-                                    <?php foreach ($movs_por_lote[$lote['id']] as $mov): ?>
-                                    <?php list($rotulo_acao, $classe_acao) = rotulo_acao_movimentacao($mov['acao']); ?>
-                                    <li>
-                                        <span><span class="badge <?php echo $classe_acao; ?>"><?php echo $rotulo_acao; ?></span> por <?php echo htmlspecialchars($mov['usuario']); ?></span>
-                                        <small class="text-muted"><?php echo htmlspecialchars($mov['data_hora']); ?></small>
-                                    </li>
-                                    <?php endforeach; ?>
-                                </ul>
-                            </div>
-                        </div>
-
-                        <div class="d-flex justify-content-between align-items-center mb-2">
-                            <dt class="text-uppercase text-muted mb-0" style="font-size:0.75rem;">Bipagens do Lote</dt>
-                            <?php if ($lote['status'] !== 'assinado' || usuario_e_admin()): ?>
-                            <a href="lote_bipagens.php?id=<?php echo $lote['id']; ?>" class="btn btn-sm btn-outline-primary">
-                                <i class="fas fa-pen-to-square"></i> Adicionar / Remover Bipagens
-                            </a>
-                            <?php endif; ?>
-                        </div>
-                        <div class="table-responsive">
-                            <table class="table table-striped table-sm">
-                                <thead>
-                                    <tr>
-                                        <th>ID</th>
-                                        <th>Cliente</th>
-                                        <th>Part Number Produção</th>
-                                        <th>Part Number Expedição</th>
-                                        <th>Resultado</th>
-                                        <th>Data</th>
-                                        <th>Hora</th>
-                                        <th>Usuário</th>
-                                    </tr>
-                                </thead>
-                                <tbody>
-                                    <?php foreach ($itens_por_lote[$lote['id']] as $item): ?>
-                                    <?php
-                                    $cli_item = cliente_da_bipagem($item['part_number1'], $item['part_number2']);
-                                    $clientes_lote_atual = $clientes_por_lote[$lote['nome']] ?? [];
-                                    $item_destoa = $cli_item !== null && dashboard_lote_e_misto($clientes_lote_atual);
-                                    ?>
-                                    <tr<?php echo $item_destoa ? ' class="table-warning"' : ''; ?>>
-                                        <td><?php echo (int)$item['id']; ?></td>
-                                        <td>
-                                            <?php if ($cli_item !== null): ?>
-                                            <span class="badge <?php echo dashboard_cor_cliente($cli_item); ?>"><?php echo htmlspecialchars($cli_item); ?></span>
-                                            <?php else: ?>
-                                            <span class="text-muted">—</span>
-                                            <?php endif; ?>
-                                        </td>
-                                        <td><span class="badge bg-dark"><?php echo htmlspecialchars($item['part_number1']); ?></span> <?php echo badge_duplicidade_confirmada($item); ?></td>
-                                        <td><span class="badge bg-secondary"><?php echo htmlspecialchars($item['part_number2']); ?></span></td>
-                                        <td>
-                                            <?php if ($item['resultado'] === 'LIBERADO'): ?>
-                                            <span class="badge bg-success">LIBERADO</span>
-                                            <?php else: ?>
-                                            <span class="badge bg-danger">REJEITADO</span>
-                                            <?php endif; ?>
-                                        </td>
-                                        <td><?php echo htmlspecialchars($item['data']); ?></td>
-                                        <td><?php echo htmlspecialchars($item['hora']); ?></td>
-                                        <td><?php echo htmlspecialchars($item['usuario']); ?></td>
-                                    </tr>
-                                    <?php endforeach; ?>
-                                </tbody>
-                            </table>
-                        </div>
-                    </div>
-                    <?php
-                    // Botão de ação duplicado aqui no rodapé do modal para melhorar o
-                    // fluxo do operador: assim ele segue direto para confirmar os dados
-                    // sem precisar fechar o modal e procurar o botão na linha da tabela.
-                    ?>
-                    <div class="modal-footer">
-                        <?php if ($lote['status'] === 'criado'): ?>
-                        <a href="confirmar_lote.php?id=<?php echo $lote['id']; ?>" class="btn btn-primary">
-                            <i class="fas fa-clipboard-check"></i> Confirmar Dados
-                        </a>
-                        <?php elseif ($lote['status'] === 'aguardando_assinatura'): ?>
-                        <a href="confirmar_lote.php?id=<?php echo $lote['id']; ?>" class="btn btn-outline-primary">
-                            <i class="fas fa-pen"></i> Editar Dados
-                        </a>
-                        <?php elseif ($lote['status'] === 'assinado' && usuario_e_admin()): ?>
-                        <a href="confirmar_lote.php?id=<?php echo $lote['id']; ?>" class="btn btn-outline-dark">
-                            <i class="fas fa-user-shield"></i> Editar Dados (Admin)
-                        </a>
-                        <?php endif; ?>
-                        <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">Fechar</button>
-                    </div>
-                </div>
-            </div>
-        </div>
-        <?php endforeach; ?>
-
         <?php paginacao_html($pg['pagina_atual'], $pg['total_paginas'], $pg['tamanho_pagina'], $opcoes_tamanho_pagina); ?>
-
         <?php endif; ?>
     </div>
 
-    <!-- Modal de confirmação de exclusão de lote - único, reaproveitado por
-         todos os botões de excluir (preenchido via JS com o lote clicado) -
-         substitui o confirm() nativo do navegador. -->
-    <div class="modal fade" id="modalExcluirLote" tabindex="-1" aria-hidden="true">
-        <div class="modal-dialog">
+    <div class="modal fade" id="modalFilaBloqueada" tabindex="-1" aria-hidden="true">
+        <div class="modal-dialog modal-dialog-centered">
             <div class="modal-content">
-                <div class="modal-header border-0">
-                    <h5 class="modal-title"><i class="fas fa-triangle-exclamation text-danger"></i> Excluir Lote</h5>
-                    <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+                <div class="modal-header bg-warning">
+                    <h5 class="modal-title"><i class="fas fa-triangle-exclamation"></i> Não é possível preencher agora</h5>
+                    <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Fechar"></button>
                 </div>
-                <div class="modal-body">
-                    <p class="mb-1">Tem certeza que deseja excluir o lote <strong class="lote-nome" id="modalExcluirLoteNome"></strong>?</p>
-                    <p class="text-muted small mb-0">As bipagens deste lote voltarão a ficar sem lote, disponíveis para entrar em um novo agrupamento. Esta ação não pode ser desfeita.</p>
-                </div>
-                <div class="modal-footer border-0">
-                    <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">Cancelar</button>
-                    <form method="POST" action="" id="formExcluirLote">
-                        <input type="hidden" name="action" value="excluir_lote">
-                        <input type="hidden" name="id" id="modalExcluirLoteId" value="">
-                        <button type="submit" class="btn btn-danger"><i class="fas fa-trash"></i> Excluir Lote</button>
-                    </form>
+                <div class="modal-body" id="modalFilaBloqueadaTexto"></div>
+                <div class="modal-footer">
+                    <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Entendi</button>
                 </div>
             </div>
         </div>
@@ -821,11 +818,38 @@ $total_bipagens_livres = (int)$conn->query("SELECT COUNT(*) FROM validacoes WHER
 
     <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.1.3/dist/js/bootstrap.bundle.min.js"></script>
     <script>
-        document.getElementById('modalExcluirLote').addEventListener('show.bs.modal', function (evento) {
-            var botao = evento.relatedTarget;
-            document.getElementById('modalExcluirLoteNome').textContent = botao.dataset.loteNome;
-            document.getElementById('modalExcluirLoteId').value = botao.dataset.loteId;
+        // Expandir/recolher: carregamento -> notas -> part numbers. Recolher um nível também
+        // fecha os de baixo (para reabrir limpo).
+        function alternarFilhos(alvo, abrir) {
+            document.querySelectorAll('.btn-toggle-cam[data-alvo="' + alvo + '"]').forEach(function (b) {
+                b.setAttribute('aria-expanded', abrir ? 'true' : 'false');
+            });
+            // carregamento (cam-N) abre as linhas de nota; nota (nota-N) abre as de part number
+            var sel = alvo.indexOf('cam-') === 0 ? 'tr.nota-row.' + alvo : 'tr.pn-row.' + alvo;
+            document.querySelectorAll(sel).forEach(function (tr) {
+                tr.classList.toggle('cam-aberto', abrir);
+                var b = tr.querySelector('.btn-toggle-cam');
+                if (!abrir && b) { alternarFilhos(b.dataset.alvo, false); }
+            });
+        }
+        document.addEventListener('click', function (e) {
+            var gatilho = e.target.closest('.btn-toggle-cam, .titulo-cam-toggle');
+            if (!gatilho) { return; }
+            var alvo = gatilho.dataset.alvo;
+            var botao = document.querySelector('.btn-toggle-cam[data-alvo="' + alvo + '"]');
+            alternarFilhos(alvo, botao.getAttribute('aria-expanded') !== 'true');
+        });
+
+        // Botões de preencher/editar bipagens de um caminhão bloqueado pela fila da cancela:
+        // avisa na hora, sem abrir a página.
+        document.addEventListener('click', function (e) {
+            var alvo = e.target.closest('[data-motivo-fila]');
+            if (!alvo) { return; }
+            e.preventDefault();
+            document.getElementById('modalFilaBloqueadaTexto').textContent = alvo.dataset.motivoFila;
+            bootstrap.Modal.getOrCreateInstance(document.getElementById('modalFilaBloqueada')).show();
         });
     </script>
+<?php include __DIR__ . '/voltar.php'; ?>
 </body>
 </html>
