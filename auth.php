@@ -812,3 +812,17 @@ function buscar_lote($lote_id) {
     $lote = $stmt->fetch(PDO::FETCH_ASSOC);
     return $lote !== false ? $lote : null;
 }
+
+// Selo de ressalva para bipagem LIBERADA que era duplicada e foi aceita: ou o
+// operador confirmou no aviso do fluxo Colômbia (Expedicao.php), ou o modo
+// "permitir duplicadas" estava ligado. Usado em Leituras, Criar/Editar Lote e Dashboard.
+function badge_duplicidade_confirmada($bipagem) {
+    if (empty($bipagem['duplicidade_confirmada'])) {
+        return '';
+    }
+    $titulo = 'Etiqueta já liberada antes, aceita como duplicada (confirmada pelo operador ou modo "permitir duplicadas")';
+    if (!empty($bipagem['etiqueta_producao_duplicada'])) {
+        $titulo .= ' - Código: ' . $bipagem['etiqueta_producao_duplicada'];
+    }
+    return '<span class="badge bg-danger" title="' . htmlspecialchars($titulo) . '"><i class="fas fa-exclamation-triangle"></i> Duplicada aceita</span>';
+}

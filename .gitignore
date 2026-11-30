@@ -1,1 +1,8 @@
+# Bancos SQLite: dados reais, cada ambiente tem o seu. Nunca versionar.
+*.db
+*.sqlite
+*.db-journal
+*.db-wal
+*.db-shm
+/data/
 /backups/

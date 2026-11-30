@@ -1,0 +1,80 @@
+REPLICAR O BANCO DO PROXMOX PARA O in0112 (copia automatica, mao unica)
+=======================================================================
+Proxmox (172.16.190.143, PRINCIPAL)  ---(in0112 PUXA a cada 15 min)--->  in0112
+
+O in0112 e Windows e nao aceita SSH. Entao:
+  - NO PROXMOX: um cron gera uma copia consistente do banco.
+  - NO in0112: uma tarefa agendada baixa essa copia (scp) para C:\expedtron-replica.
+So o Proxmox recebe bipagens. O in0112 NAO e tocado no banco em uso: a copia
+fica numa pasta a parte. O que for gravado no in0112 nao volta.
+
+
+=== PARTE A - NO PROXMOX (gera a copia) =======================================
+
+A1) No PC: enviar os arquivos
+    cd C:\Users\lucas.g\projetos\in0112\expedtron\para_producao
+    scp sync_db_proxmox.sh backup_db.php root@172.16.190.143:/root/expedtron/
+
+A2) No Proxmox: conferir se o container tem o backup_db.php
+    docker exec expedtron ls /var/www/html/backup_db.php
+    # Se der "No such file": cd /root/expedtron && docker compose up -d --build
+
+A3) No Proxmox: preparar e testar
+    cd /root/expedtron
+    sed -i 's/\r$//' sync_db_proxmox.sh
+    chmod +x sync_db_proxmox.sh
+    ./sync_db_proxmox.sh
+    tail -3 /var/log/sync_db_proxmox.log       # "OK - copia pronta ..."
+    ls -la data/sync/ValidacaoPN_sync.db
+
+A4) No Proxmox: agendar (a cada 15 min)
+    ( crontab -l 2>/dev/null; echo '*/15 * * * * /root/expedtron/sync_db_proxmox.sh' ) | crontab -
+    crontab -l
+
+
+=== PARTE B - NO in0112 (busca a copia) ======================================
+
+B1) Copiar puxar_banco_proxmox.ps1 para o in0112 (ex.: C:\expedtron-replica\).
+
+B2) No in0112, no PowerShell, com o MESMO usuario que vai rodar a tarefa:
+    # cria a chave (se ainda nao existir)
+    if (-not (Test-Path "$env:USERPROFILE\.ssh\id_ed25519")) { ssh-keygen -t ed25519 -N '""' -f "$env:USERPROFILE\.ssh\id_ed25519" }
+    # mostra a chave publica (copie a linha inteira)
+    Get-Content "$env:USERPROFILE\.ssh\id_ed25519.pub"
+
+B3) No Proxmox: autorizar essa chave (cole a linha copiada no lugar de <CHAVE>)
+    echo '<CHAVE>' >> ~/.ssh/authorized_keys
+    chmod 600 ~/.ssh/authorized_keys
+
+B4) No in0112: testar o login sem senha
+    ssh -i "$env:USERPROFILE\.ssh\id_ed25519" -o BatchMode=yes root@172.16.190.143 "echo ok"
+    # tem que imprimir "ok" (na 1a vez, aceite a pergunta do fingerprint antes)
+
+B5) No in0112: rodar uma vez na mao
+    powershell -ExecutionPolicy Bypass -File C:\expedtron-replica\puxar_banco_proxmox.ps1
+    Get-Content C:\expedtron-replica\sync.log -Tail 3     # "OK - ... bytes"
+    dir C:\expedtron-replica
+
+B6) No in0112: agendar a cada 15 min (PowerShell como administrador)
+    $a = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument '-NoProfile -ExecutionPolicy Bypass -File C:\expedtron-replica\puxar_banco_proxmox.ps1'
+    $t = New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 15)
+    Register-ScheduledTask -TaskName 'Replica banco Proxmox' -Action $a -Trigger $t -User "$env:USERDOMAIN\$env:USERNAME" -RunLevel Highest
+    # (pede a senha do usuario do Windows, para rodar sem sessao aberta)
+
+
+=== ACOMPANHAR ===============================================================
+  Proxmox:  tail -f /var/log/sync_db_proxmox.log
+  in0112:   Get-Content C:\expedtron-replica\sync.log -Tail 20 -Wait
+
+
+=== SE O PROXMOX CAIR ========================================================
+  No in0112, a copia mais recente esta em C:\expedtron-replica\ValidacaoPN_replica.db.
+  Para usar: pare o sistema do in0112, faca backup do banco dele e copie a
+  replica por cima. Perde no maximo as ultimas ~15 min de bipagens.
+
+
+=== LIMITES ==================================================================
+- E copia de seguranca, NAO e dois bancos ao vivo.
+- Atraso de ate 15 min (mude 15 para 5 nas duas pontas, se quiser menos).
+- O in0112 precisa conseguir abrir conexao para o Proxmox na porta 22.
+- A senha do Proxmox NAO e usada em nenhum arquivo, so a chave SSH.

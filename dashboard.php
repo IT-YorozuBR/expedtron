@@ -744,7 +744,7 @@ $total_bipagens_livres = (int)$conn->query("SELECT COUNT(*) FROM validacoes WHER
                                             <span class="text-muted">—</span>
                                             <?php endif; ?>
                                         </td>
-                                        <td><span class="badge bg-dark"><?php echo htmlspecialchars($item['part_number1']); ?></span></td>
+                                        <td><span class="badge bg-dark"><?php echo htmlspecialchars($item['part_number1']); ?></span> <?php echo badge_duplicidade_confirmada($item); ?></td>
                                         <td><span class="badge bg-secondary"><?php echo htmlspecialchars($item['part_number2']); ?></span></td>
                                         <td>
                                             <?php if ($item['resultado'] === 'LIBERADO'): ?>

@@ -248,25 +248,6 @@ vale como etiqueta de **produção** (passo 1). Exemplo:
   bipado, como nas demais (premissa: a etiqueta de expedição traz o PN).
 - Testado só a função de extração; fluxo completo não foi exercitado.
 
-### `Expedicao.php` — exportação Excel com nota e horário da expedição
-`gerar_relatorio_exportacao()` agora faz `LEFT JOIN lotes` em `validacoes`.
-- Aba de bipagens: novas colunas **Nº da Nota**, **Dia da Expedição** e
-  **Horário da Expedição** (após "Lote"). Horário = `substr(assinado_em, 11, 8)`.
-- Aba de lotes: novas colunas **Horário da Expedição** e **Nº da Nota**.
-- Sem lote / sem dado → `-`.
-
-### Etiqueta dupla com "permitir duplicadas" (`Expedicao.php`)
-Na raiz, a checagem "etiqueta já liberada" também vale para PN de etiqueta
-dupla, e o código dessas linhas fica em `etiqueta_producao` (fora do índice
-único). Essa mudança **não** está na versão de `para_producao/`.
-
-### Pastas de deploy parcial
-- `expedicao.php antigo/Expedicao.php` — cópia de 05/10, estado anterior.
-- `para_producao/expedicao.php` — o `Expedicao.php` de 05/10 + **só** etiqueta de
-  terceiros + colunas do Excel (sem as mudanças de etiqueta dupla acima).
-  Em produção o arquivo se chama `Expedicao.php` (E maiúsculo, Apache/Linux
-  diferencia) — renomear ao enviar.
-
 ### `codigos_equivalencia.php` — `pn_exibicao_lote()`
 Antes retornava só `['part_number' => <Yorozu>, 'eh_colombia' => bool]` e
 decidia o Yorozu olhando só `part_number1`. Agora separa Yorozu × Renault

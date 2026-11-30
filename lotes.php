@@ -255,6 +255,7 @@ if (usuario_e_admin()) {
                     <td><?php echo (int)$b['id']; ?></td>
                     <td>
                         <?php echo lotes_badge_pn_producao($b['part_number1'], $b['part_number2'], $mapa_equivalencia); ?>
+                        <?php echo badge_duplicidade_confirmada($b); ?>
                         <?php if ((int)$b['etiquetas_lidas'] > 1): ?>
                         <span class="badge bg-info text-dark" title="<?php echo (int)$b['etiquetas_lidas']; ?> etiquetas lidas para esta peça, contadas como 1 bipagem">
                             <i class="fas fa-copy"></i> x<?php echo (int)$b['etiquetas_lidas']; ?>

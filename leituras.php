@@ -430,9 +430,7 @@ function leituras_url_sem($chaves) {
                                         <i class="fas fa-clone"></i> Dupla
                                     </span>
                                     <?php endif; ?>
-                                    <?php if (!empty($l['duplicidade_confirmada'])): ?>
-                                    <span class="badge bg-danger" title="Etiqueta já liberada antes, aceita com o modo 'permitir duplicadas' ligado<?php echo !empty($l['etiqueta_producao_duplicada']) ? ' - Código: ' . htmlspecialchars($l['etiqueta_producao_duplicada']) : ''; ?>"><i class="fas fa-exclamation-triangle"></i> Duplicada aceita</span>
-                                    <?php endif; ?>
+                                    <?php echo badge_duplicidade_confirmada($l); ?>
                                     <?php if ((int)$l['etiquetas_lidas'] > 1): ?>
                                     <span class="badge bg-info text-dark" title="<?php echo (int)$l['etiquetas_lidas']; ?> etiquetas lidas para esta peça, contadas como 1 bipagem">
                                         <i class="fas fa-copy"></i> x<?php echo (int)$l['etiquetas_lidas']; ?>

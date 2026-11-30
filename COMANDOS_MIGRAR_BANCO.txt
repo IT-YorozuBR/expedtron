@@ -1,0 +1,63 @@
+MIGRAR O BANCO (ValidacaoPN.db) PARA A VM
+==========================================
+ATENCAO: isto SUBSTITUI o banco da producao inteiro. O que foi gravado la
+depois da copia local se perde. Backup no passo 2 permite voltar.
+
+Valores usados (troque se mudar):
+  VM ........ root@172.16.190.143
+  Pasta ..... /root/expedtron        (onde ficam docker-compose.yml e data/)
+  Container . expedtron
+  Banco ..... data/ValidacaoPN.db  ->  /var/www/data/ValidacaoPN.db (no container)
+
+
+--- PASSO 0 - NO PC (PowerShell): conferir o banco local ---------------------
+cd C:\Users\lucas.g\projetos\in0112\expedtron\para_producao
+Get-Item ValidacaoPN.db | Select Length, LastWriteTime
+Get-FileHash ValidacaoPN.db -Algorithm MD5
+# anote o MD5 e o tamanho (esperado: ~100614144 bytes, 19269 bipagens)
+
+
+--- PASSO 1 - NO PC (PowerShell): enviar para arquivo temporario -------------
+scp ValidacaoPN.db root@172.16.190.143:/root/ValidacaoPN.novo.db
+
+
+--- PASSO 2 - NA VM: conferir o envio e fazer backup -------------------------
+ls -la /root/ValidacaoPN.novo.db
+md5sum /root/ValidacaoPN.novo.db        # tem que ser igual ao MD5 do passo 0
+cd /root/expedtron
+cp data/ValidacaoPN.db /root/ValidacaoPN.prod-antes-$(date +%Y%m%d-%H%M).db
+ls -la /root/ValidacaoPN.prod-antes-*.db
+
+
+--- PASSO 3 - NA VM: parar, substituir, subir --------------------------------
+docker compose stop expedtron
+cp -f /root/ValidacaoPN.novo.db data/ValidacaoPN.db
+rm -f data/ValidacaoPN.db-wal data/ValidacaoPN.db-shm
+docker compose start expedtron
+# cp -f POR CIMA do arquivo (nao use mv): mantem dono, permissoes e contexto
+# SELinux que o container ja usa.
+
+
+--- PASSO 4 - NA VM: conferir ------------------------------------------------
+docker exec expedtron php -r '$p=new PDO("sqlite:/var/www/data/ValidacaoPN.db"); echo $p->query("select count(*) from validacoes")->fetchColumn(),PHP_EOL;'
+# esperado: 19269
+docker logs --tail 30 expedtron
+# abrir o sistema, fazer login e abrir Leituras/Lotes
+
+
+--- SE DER ERRO DE PERMISSAO NO LOG (unable to open database) ----------------
+chown 33:33 data/ValidacaoPN.db
+chmod 664 data/ValidacaoPN.db
+docker compose restart expedtron
+
+
+--- VOLTAR ATRAS (rollback) --------------------------------------------------
+cd /root/expedtron
+docker compose stop expedtron
+cp -f /root/ValidacaoPN.prod-antes-<DATA-HORA>.db data/ValidacaoPN.db
+docker compose start expedtron
+
+
+--- LIMPEZA (so quando estiver tudo certo) -----------------------------------
+rm /root/ValidacaoPN.novo.db
+# mantenha o backup ValidacaoPN.prod-antes-*.db por alguns dias

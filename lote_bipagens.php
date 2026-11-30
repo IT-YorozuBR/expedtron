@@ -259,7 +259,7 @@ list($rotulo_status, $classe_status) = rotulo_status_lote($lote['status']);
                                         </div>
                                     </td>
                                     <td><?php echo (int)$item['id']; ?></td>
-                                    <td><?php echo lote_bipagens_badge_pn_producao($item['part_number1'], $item['part_number2'], $mapa_equivalencia); ?></td>
+                                    <td><?php echo lote_bipagens_badge_pn_producao($item['part_number1'], $item['part_number2'], $mapa_equivalencia); ?> <?php echo badge_duplicidade_confirmada($item); ?></td>
                                     <td><span class="badge bg-secondary"><?php echo htmlspecialchars($item['part_number2']); ?></span></td>
                                     <td><?php echo htmlspecialchars($item['data']); ?></td>
                                     <td><?php echo htmlspecialchars($item['hora']); ?></td>
@@ -301,7 +301,7 @@ list($rotulo_status, $classe_status) = rotulo_status_lote($lote['status']);
                         <input type="checkbox" class="form-check-input chk-adicionar" name="adicionar_ids[]" value="<?php echo (int)$b['id']; ?>">
                     </td>
                     <td><?php echo (int)$b['id']; ?></td>
-                    <td><?php echo lote_bipagens_badge_pn_producao($b['part_number1'], $b['part_number2'], $mapa_equivalencia); ?></td>
+                    <td><?php echo lote_bipagens_badge_pn_producao($b['part_number1'], $b['part_number2'], $mapa_equivalencia); ?> <?php echo badge_duplicidade_confirmada($b); ?></td>
                     <td><span class="badge bg-secondary"><?php echo htmlspecialchars($b['part_number2']); ?></span></td>
                     <td><?php echo htmlspecialchars($identificacao_yorozu['descricao'] ?? '-'); ?></td>
                     <td><?php echo htmlspecialchars($identificacao_yorozu['cliente'] ?? '-'); ?></td>
