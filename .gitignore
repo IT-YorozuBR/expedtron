@@ -17,3 +17,5 @@
 
 # Config local de cada ambiente (ver .env.example)
 .env
+/redirecionar.php
+/Expedicao_redirect.php
