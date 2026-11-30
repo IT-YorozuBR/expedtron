@@ -3,3 +3,5 @@ ValidacaoPN.db
 data/
 SECURITY_REVIEW.md
 FLUXO_LOTES.md
+.env
+.env.example

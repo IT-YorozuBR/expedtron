@@ -11,3 +11,6 @@
 /COMANDOS_*.txt
 /puxar_banco_proxmox.ps1
 /sync_db_proxmox.sh
+
+# Config local de cada ambiente (ver .env.example)
+.env
