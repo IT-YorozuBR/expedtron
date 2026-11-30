@@ -1,7 +1,9 @@
 services:
   expedtron:
     build: .
-    container_name: expedtron
+    # Nome vem do .env da pasta (CONTAINER_NAME). Sem .env = producao (expedtron).
+    # Homologacao usa CONTAINER_NAME=expedtron-homolog para nao colidir.
+    container_name: ${CONTAINER_NAME:-expedtron}
     restart: unless-stopped
     environment:
       TZ: America/Sao_Paulo

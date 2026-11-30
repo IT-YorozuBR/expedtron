@@ -123,6 +123,48 @@ Detalhes que valem lembrar:
 - Trocar o **banco** da produção é outro procedimento (`COMANDOS_MIGRAR_BANCO.txt`),
   e substitui tudo. Não faz parte do deploy de código.
 
+## 6.2 Ambiente de homologação na mesma VM
+
+Dois ambientes lado a lado, com nomes que não colidem:
+
+| | Produção | Homologação |
+|---|---|---|
+| Branch | `main` | `homolog` |
+| Pasta na VM | `/root/expedtron` | `/root/expedtron-homolog` |
+| Container | `expedtron` | `expedtron-homolog` |
+| Endereço | o atual da produção | mesmo nome com `-homolog` (ex.: `exped-homolog.<dominio-interno>`) |
+| Banco | `/root/expedtron/data/` | `/root/expedtron-homolog/data/` (outro arquivo) |
+| `.env` | não precisa | `CONTAINER_NAME=expedtron-homolog` |
+
+(Os nomes internos reais não ficam neste arquivo porque o repo é público;
+estão nos `COMANDOS_*.txt` locais.)
+
+Criar (uma vez):
+```bash
+cd /root
+git clone -b homolog https://github.com/IT-YorozuBR/expedtron.git expedtron-homolog
+cd expedtron-homolog
+cp .env.example .env                 # já traz CONTAINER_NAME=expedtron-homolog
+mkdir -p data
+# banco de teste: cópia do de produção (dados reais -> manter só na rede interna)
+cp /root/expedtron/data/ValidacaoPN.db data/ValidacaoPN.db
+chown 33:33 data/ValidacaoPN.db && chmod 664 data/ValidacaoPN.db
+docker compose up -d --build
+docker logs --tail 30 expedtron-homolog
+```
+No Nginx Proxy Manager: novo *Proxy Host* com o endereço de homologação
+-> host `expedtron-homolog`, porta `80` (mesma rede `nginx-proxy-manager_default`).
+Pedir ao DNS interno o nome de homologação apontando para a mesma VM.
+
+Atualizar a homologação: `cd /root/expedtron-homolog && git pull && docker compose up -d --build`.
+
+Cuidados:
+- Confirme se o leitor da **cancela** aceita QR gerado na homologação
+  (`ABRIR <ciclo>`): QR de homolog pode abrir a cancela real.
+- Bipagens/lotes de homolog ficam só no banco de homolog; refazer a cópia
+  do banco de produção quando quiser dados frescos (parar o container antes).
+- Nunca aponte a homologação para o banco de produção.
+
 ## 7. Voltar atrás (rollback)
 
 Código: na VM, `git checkout <tag-anterior>` e `docker compose up -d --build`
