@@ -3,16 +3,28 @@
 Notas para sessões futuras. Descreve a arquitetura, as peculiaridades já
 conhecidas e as mudanças feitas por sessões anteriores do Claude.
 
+## ⚠️ Repositório, branches e deploy (leia primeiro)
+
+Detalhes e comandos em **`FLUXO_GIT.md`**. Resumo:
+- Esta pasta (`expedtron-producao`) é a branch **`main` = PRODUÇÃO**. A versão
+  com carregamentos/NF-e/QR da cancela é a branch **`homolog`**, na pasta
+  irmã `expedtron-homolog`. Uma pasta por branch; não trocar de branch aqui.
+- Repo **público** no GitHub. `.db`, XML/EDI de nota e arquivos com IP da VM
+  **não** vão para o Git (`.gitignore`). Nada de `git add -f` em banco.
+- Não dar `push`, tag, merge na `main` nem deploy sem o usuário pedir.
+- Corrigiu algo aqui? Depois: `git merge main` na `homolog`.
+- A pasta `expedtron` (original) é só backup (`snapshot-pre-reorganizacao`).
+
 ## Visão geral
 
 - App PHP puro (sem framework), servido por Apache. Uma página = um arquivo
   `.php` na raiz. Sem build step, sem Composer.
 - Banco: **SQLite** único, `ValidacaoPN.db`. Em produção/Docker o caminho vem
   da env `DB_PATH` (`/var/www/data/ValidacaoPN.db`, fora da pasta pública);
-  sem env, cai em `__DIR__ . '/ValidacaoPN.db'` (a cópia versionada na raiz).
-- **`ValidacaoPN.db` está commitado no git** e vem com dados reais. Qualquer
-  bipagem de teste feita localmente suja esse arquivo — avise o usuário e
-  informe os `id`s inseridos para ele poder limpar.
+  sem env, cai em `__DIR__ . '/ValidacaoPN.db'` (cópia **local**, fora do git).
+- **`ValidacaoPN.db` NÃO é versionado** (`.gitignore`; tem dados reais e o repo
+  é público). A cópia na pasta é só para rodar/testar localmente; bipagem de
+  teste suja só ela — avise o usuário e informe os `id`s inseridos.
 - Frontend: Bootstrap 5 + Font Awesome via CDN. Zero JS de build.
 - Planilhas `.xlsx` são lidas "na mão" (ZipArchive + XML), sem biblioteca —
   ver `parts_yorozu.php` e `codigos_equivalencia.php`. Há sempre um
@@ -342,9 +354,12 @@ Existe também `bipagens_teste_colombia.sql` (no scratchpad da sessão, não no
 repo) gerado para popular outro banco: 24 linhas com `usuario =
 'TESTE-COLOMBIA'`, limpáveis por esse campo.
 
-## Diretórios a ignorar
+## Estrutura de pastas
 
-`backup/`, `bkb/`, `testeCriacaoLote/` são cópias antigas/paralelas de
-arquivos do projeto. **Não são carregadas em produção** — não editar,
-não usar como referência do estado atual. Buscas (`grep -r`) vão bater
-nesses; filtrar para a raiz.
+Esta branch é enxuta: raiz = app (`*.php`, planilhas `.xlsx` lidas pelo
+código, `Dockerfile`, `docker-compose.yml`, `docker/`) + `etiquetas_teste/`,
+`emails/`, `documentos/`. Os arquivos `ETIQUETAS_TESTE_*.txt` citados acima
+estão em `etiquetas_teste/`. As pastas antigas (`legado/`, `bkb/`,
+`testeCriacaoLote/`…) não existem mais aqui; estão só no histórico do git e
+no backup `snapshot-pre-reorganizacao`. A versão com carregamentos agora é
+a branch `homolog`, **não** uma pasta.
